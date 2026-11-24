@@ -194,15 +194,8 @@ impl MitmDesktopApp {
         };
         Theme::change(theme_mode, Some(window), cx);
 
-        let connection = if let Some(local_conn) = local_proxy::active_connection() {
-            local_conn
-        } else if let Some(active_profile) = config
-            .profiles
-            .iter()
-            .find(|p| p.id == config.active_profile_id)
-            .cloned()
-            .or_else(|| config.profiles.first().cloned())
-        {
+        let local_conn = local_proxy::active_connection();
+        let connection = if let Some(active_profile) = config.startup_profile(local_conn.is_some()).cloned() {
             let password = profiles::load_password(&active_profile.id, config.use_system_keychain);
             ActiveConnection {
                 name: active_profile.name,
@@ -212,6 +205,8 @@ impl MitmDesktopApp {
                 accept_invalid_certs: active_profile.accept_invalid_certs,
                 embedded: None,
             }
+        } else if let Some(local_conn) = local_conn {
+            local_conn
         } else {
             ActiveConnection {
                 name: "未连接".to_owned(),

@@ -330,6 +330,7 @@ impl ConnectionModalView {
             self.config.profiles.push(profile.clone());
         }
         self.config.active_profile_id = profile.id.clone();
+        self.config.use_local_proxy = false;
         if let Err(err) = profiles::save_config(&self.config) {
             self.error = Some(err.to_string());
             cx.notify();
@@ -416,6 +417,7 @@ impl ConnectionModalView {
     }
 
     fn start_local(&mut self, cx: &mut Context<Self>) {
+        self.config.use_local_proxy = true;
         let Some(cfg) = self.save_local_config(cx) else {
             return;
         };
@@ -477,6 +479,11 @@ impl ConnectionModalView {
 
     fn switch_to_local(&mut self, cx: &mut Context<Self>) {
         if let Some(conn) = local_proxy::active_connection() {
+            self.config.use_local_proxy = true;
+            if let Err(err) = profiles::save_config(&self.config) {
+                self.error = Some(err.to_string());
+            }
+            cx.emit(ConnectionModalEvent::ConfigUpdated(self.config.clone()));
             cx.emit(ConnectionModalEvent::Connect(conn));
             cx.emit(ConnectionModalEvent::Close);
         }

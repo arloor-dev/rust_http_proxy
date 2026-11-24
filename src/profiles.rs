@@ -142,6 +142,9 @@ impl Default for FontScales {
 pub struct AppConfig {
     pub active_profile_id: String,
     pub profiles: Vec<ConnectionProfile>,
+    /// The last connection picked for the main window was the built-in proxy rather than `active_profile_id`.
+    #[serde(default = "default_true")]
+    pub use_local_proxy: bool,
     #[serde(default)]
     pub local_proxy: LocalProxyConfig,
     #[serde(default)]
@@ -165,6 +168,7 @@ impl Default for AppConfig {
         Self {
             active_profile_id: String::new(),
             profiles: Vec::new(),
+            use_local_proxy: true,
             local_proxy: LocalProxyConfig::default(),
             dark_mode: false,
             close_to_tray: true,
@@ -173,6 +177,22 @@ impl Default for AppConfig {
             auto_enable_system_proxy: false,
             use_system_keychain: false,
             font_scales: FontScales::default(),
+        }
+    }
+}
+
+impl AppConfig {
+    /// The remote profile the main window should open with; `None` means the built-in proxy (or nothing).
+    pub fn startup_profile(&self, local_proxy_running: bool) -> Option<&ConnectionProfile> {
+        let remote = self
+            .profiles
+            .iter()
+            .find(|p| p.id == self.active_profile_id)
+            .or_else(|| self.profiles.first());
+        if local_proxy_running && (self.use_local_proxy || remote.is_none()) {
+            None
+        } else {
+            remote
         }
     }
 }
@@ -460,6 +480,30 @@ mod tests {
         let cfg = AppConfig::default();
         assert!(cfg.profiles.is_empty());
         assert!(cfg.active_profile_id.is_empty());
+    }
+
+    #[test]
+    fn startup_profile_follows_last_choice() {
+        let mut cfg = AppConfig::default();
+        cfg.profiles.push(profile("remote-1", "开发机", "https://10.0.0.8:444"));
+        cfg.profiles.push(profile("remote-2", "测试机", "https://10.0.0.9:444"));
+        cfg.active_profile_id = "remote-2".to_owned();
+
+        assert!(cfg.startup_profile(true).is_none());
+        assert_eq!(cfg.startup_profile(false).map(|p| p.id.as_str()), Some("remote-2"));
+
+        cfg.use_local_proxy = false;
+        assert_eq!(cfg.startup_profile(true).map(|p| p.id.as_str()), Some("remote-2"));
+
+        cfg.profiles.clear();
+        assert!(cfg.startup_profile(true).is_none());
+        assert!(cfg.startup_profile(false).is_none());
+    }
+
+    #[test]
+    fn use_local_proxy_defaults_to_true_for_old_configs() {
+        let cfg: AppConfig = serde_json::from_str(r#"{"active_profile_id":"","profiles":[]}"#).unwrap();
+        assert!(cfg.use_local_proxy);
     }
 
     #[test]
