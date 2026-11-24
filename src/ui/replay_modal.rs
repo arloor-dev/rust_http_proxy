@@ -13,6 +13,7 @@ use crate::client::{MitmClient, ReplayRequest, ReplayResponse};
 use crate::clipboard::copy_text_to_clipboard;
 use crate::format::{format_bytes, format_headers, pretty_body};
 use crate::model::RecordDetail;
+use crate::ui::scaled::{modal_max_size, mono_text_size, rpx};
 use crate::ui::status_badge;
 
 const REPLAY_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"];
@@ -156,16 +157,19 @@ impl ReplayModalView {
 }
 
 impl Render for ReplayModalView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let border = theme.border;
         let muted = theme.muted_foreground;
+        let max_size = modal_max_size(window);
 
         div()
             .flex()
             .flex_col()
-            .w(px(920.))
-            .h(px(680.))
+            .w(rpx(920.))
+            .h(rpx(680.))
+            .max_w(max_size.width)
+            .max_h(max_size.height)
             .bg(theme.background)
             .border_1()
             .border_color(border)
@@ -178,23 +182,28 @@ impl Render for ReplayModalView {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(12.))
                     .px(px(16.))
                     .py(px(12.))
                     .border_b_1()
                     .border_color(border)
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap(px(10.))
                             .child(
                                 div()
+                                    .flex_none()
                                     .text_base()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .child("重放请求 (Replay)"),
                             )
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_xs()
                                     .text_color(muted)
                                     .child("修改参数后可经由当前 MITM 代理或直连重发"),
@@ -224,34 +233,43 @@ impl Render for ReplayModalView {
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .child(div().flex().gap(px(3.)).children(REPLAY_METHODS.iter().map(|m| {
-                                let selected = self.method.eq_ignore_ascii_case(m);
-                                let method_str = (*m).to_owned();
-                                Button::new(SharedString::from(format!("replay-m-{m}")))
-                                    .xsmall()
-                                    .label(*m)
-                                    .when(selected, |b| b.primary())
-                                    .when(!selected, |b| b.outline())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.method = method_str.clone();
-                                        cx.notify();
-                                    }))
-                            })))
-                            .child(div().flex_1().child(Input::new(&self.url_input).small()))
                             .child(
-                                Button::new("replay-send")
-                                    .primary()
-                                    .small()
-                                    .loading(self.sending)
-                                    .label(if self.sending { "发送中…" } else { "▶ 发送" })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.send(window, cx);
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .gap(px(3.))
+                                    .children(REPLAY_METHODS.iter().map(|m| {
+                                        let selected = self.method.eq_ignore_ascii_case(m);
+                                        let method_str = (*m).to_owned();
+                                        Button::new(SharedString::from(format!("replay-m-{m}")))
+                                            .xsmall()
+                                            .label(*m)
+                                            .when(selected, |b| b.primary())
+                                            .when(!selected, |b| b.outline())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.method = method_str.clone();
+                                                cx.notify();
+                                            }))
                                     })),
+                            )
+                            .child(div().flex_1().min_w_0().child(Input::new(&self.url_input).small()))
+                            .child(
+                                div().flex_none().child(
+                                    Button::new("replay-send")
+                                        .primary()
+                                        .small()
+                                        .loading(self.sending)
+                                        .label(if self.sending { "发送中…" } else { "▶ 发送" })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.send(window, cx);
+                                        })),
+                                ),
                             ),
                     )
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(18.))
                             .child(
@@ -311,7 +329,8 @@ impl Render for ReplayModalView {
                     .overflow_hidden()
                     .child(
                         div()
-                            .w(px(420.))
+                            .w(rpx(420.))
+                            .flex_none()
                             .border_r_1()
                             .border_color(border)
                             .p(px(12.))
@@ -371,8 +390,11 @@ impl Render for ReplayModalView {
                                                 .flex()
                                                 .items_center()
                                                 .justify_between()
+                                                .gap(px(8.))
                                                 .child(
                                                     div()
+                                                        .flex_1()
+                                                        .min_w_0()
                                                         .flex()
                                                         .items_center()
                                                         .gap(px(8.))
@@ -385,23 +407,25 @@ impl Render for ReplayModalView {
                                                         ))),
                                                 )
                                                 .child(
-                                                    Button::new("replay-copy-body")
-                                                        .xsmall()
-                                                        .ghost()
-                                                        .label("复制响应 Body")
-                                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                                            if copy_text_to_clipboard(&body_copy).is_ok() {
-                                                                cx.emit(ReplayModalEvent::Toast(
-                                                                    "响应 Body 已复制".to_owned(),
-                                                                ));
-                                                            }
-                                                        })),
+                                                    div().flex_none().child(
+                                                        Button::new("replay-copy-body")
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .label("复制响应 Body")
+                                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                                if copy_text_to_clipboard(&body_copy).is_ok() {
+                                                                    cx.emit(ReplayModalEvent::Toast(
+                                                                        "响应 Body 已复制".to_owned(),
+                                                                    ));
+                                                                }
+                                                            })),
+                                                    ),
                                                 ),
                                         )
                                         .child(
                                             div()
                                                 .id("replay-resp-headers")
-                                                .max_h(px(140.))
+                                                .max_h(rpx(140.))
                                                 .overflow_y_scrollbar()
                                                 .p(px(8.))
                                                 .rounded(px(6.))
@@ -423,10 +447,11 @@ impl Render for ReplayModalView {
                                                 })),
                                         )
                                         .child(
-                                            div()
-                                                .flex_1()
-                                                .min_h(px(200.))
-                                                .child(Editor::new(&self.response_body_editor).readonly(true)),
+                                            div().flex_1().min_h(px(200.)).child(
+                                                Editor::new(&self.response_body_editor)
+                                                    .text_size(mono_text_size(cx))
+                                                    .readonly(true),
+                                            ),
                                         )
                                         .into_any_element()
                                 }

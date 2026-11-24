@@ -22,7 +22,7 @@ pub struct ConnectionProfile {
     pub is_embedded: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalProxyConfig {
     pub host: String,
     pub port: u16,
@@ -56,6 +56,88 @@ fn default_true() -> bool {
     true
 }
 
+/// A region of the main window whose font size can be adjusted independently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontArea {
+    Toolbar,
+    Sidebar,
+    Records,
+    Detail,
+    Dialogs,
+}
+
+impl FontArea {
+    pub const ALL: [FontArea; 5] = [
+        FontArea::Toolbar,
+        FontArea::Sidebar,
+        FontArea::Records,
+        FontArea::Detail,
+        FontArea::Dialogs,
+    ];
+}
+
+/// Per-area font scale in percent of the theme base font size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FontScales {
+    pub toolbar: u16,
+    pub sidebar: u16,
+    pub records: u16,
+    pub detail: u16,
+    pub dialogs: u16,
+}
+
+impl FontScales {
+    pub const MIN: u16 = 70;
+    pub const MAX: u16 = 200;
+    pub const DEFAULT: u16 = 100;
+    pub const STEP: u16 = 10;
+    /// Body text is `text_xs()` (0.75rem of the 16px theme base); this makes it 16px at 100%.
+    pub const BASE_FACTOR: f32 = 4.0 / 3.0;
+
+    pub fn get(&self, area: FontArea) -> u16 {
+        let raw = match area {
+            FontArea::Toolbar => self.toolbar,
+            FontArea::Sidebar => self.sidebar,
+            FontArea::Records => self.records,
+            FontArea::Detail => self.detail,
+            FontArea::Dialogs => self.dialogs,
+        };
+        raw.clamp(Self::MIN, Self::MAX)
+    }
+
+    pub fn set(&mut self, area: FontArea, percent: u16) {
+        let percent = percent.clamp(Self::MIN, Self::MAX);
+        match area {
+            FontArea::Toolbar => self.toolbar = percent,
+            FontArea::Sidebar => self.sidebar = percent,
+            FontArea::Records => self.records = percent,
+            FontArea::Detail => self.detail = percent,
+            FontArea::Dialogs => self.dialogs = percent,
+        }
+    }
+
+    pub fn factor(&self, area: FontArea) -> f32 {
+        f32::from(self.get(area)) / 100.0 * Self::BASE_FACTOR
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Default for FontScales {
+    fn default() -> Self {
+        Self {
+            toolbar: Self::DEFAULT,
+            sidebar: Self::DEFAULT,
+            records: Self::DEFAULT,
+            detail: Self::DEFAULT,
+            dialogs: Self::DEFAULT,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppConfig {
     pub active_profile_id: String,
@@ -74,21 +156,15 @@ pub struct AppConfig {
     pub auto_enable_system_proxy: bool,
     #[serde(default)]
     pub use_system_keychain: bool,
+    #[serde(default)]
+    pub font_scales: FontScales,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
-        let default_profile = ConnectionProfile {
-            id: "local-default".to_owned(),
-            name: "本地代理 (7788)".to_owned(),
-            origin: "http://127.0.0.1:7788".to_owned(),
-            username: "admin".to_owned(),
-            accept_invalid_certs: true,
-            is_embedded: false,
-        };
         Self {
-            active_profile_id: default_profile.id.clone(),
-            profiles: vec![default_profile],
+            active_profile_id: String::new(),
+            profiles: Vec::new(),
             local_proxy: LocalProxyConfig::default(),
             dark_mode: false,
             close_to_tray: true,
@@ -96,6 +172,7 @@ impl Default for AppConfig {
             auto_start_local_proxy: true,
             auto_enable_system_proxy: false,
             use_system_keychain: false,
+            font_scales: FontScales::default(),
         }
     }
 }
@@ -129,16 +206,73 @@ pub fn load_config() -> AppConfig {
     let Ok(raw) = fs::read_to_string(&path) else {
         return AppConfig::default();
     };
-    let mut cfg: AppConfig = serde_json::from_str(&raw).unwrap_or_default();
-    if cfg.profiles.is_empty() {
-        cfg = AppConfig::default();
-    }
-    if !cfg.profiles.iter().any(|p| p.id == cfg.active_profile_id)
-        && let Some(first) = cfg.profiles.first()
-    {
-        cfg.active_profile_id = first.id.clone();
+    let Ok(cfg) = serde_json::from_str::<AppConfig>(&raw) else {
+        return AppConfig::default();
+    };
+    let removed = builtin_duplicate_ids(&cfg);
+    let (cfg, changed) = prepare_config(cfg);
+    if changed {
+        for id in removed {
+            delete_password(&id, cfg.use_system_keychain);
+        }
+        let _ = save_config(&cfg);
     }
     cfg
+}
+
+/// Drop the seeded remote profile that only duplicated the built-in proxy, and
+/// point `active_profile_id` at a profile that still exists.
+fn prepare_config(mut cfg: AppConfig) -> (AppConfig, bool) {
+    let origin = builtin_proxy_origin(&cfg.local_proxy);
+    let before = cfg.profiles.len();
+    cfg.profiles
+        .retain(|profile| !is_builtin_proxy_duplicate(profile, &origin));
+    let mut changed = cfg.profiles.len() != before;
+
+    let resolved = if cfg.profiles.iter().any(|profile| profile.id == cfg.active_profile_id) {
+        cfg.active_profile_id.clone()
+    } else {
+        cfg.profiles
+            .first()
+            .map(|profile| profile.id.clone())
+            .unwrap_or_default()
+    };
+    if cfg.active_profile_id != resolved {
+        cfg.active_profile_id = resolved;
+        changed = true;
+    }
+    (cfg, changed)
+}
+
+fn builtin_duplicate_ids(cfg: &AppConfig) -> Vec<String> {
+    let origin = builtin_proxy_origin(&cfg.local_proxy);
+    cfg.profiles
+        .iter()
+        .filter(|profile| is_builtin_proxy_duplicate(profile, &origin))
+        .map(|profile| profile.id.clone())
+        .collect()
+}
+
+fn builtin_proxy_origin(cfg: &LocalProxyConfig) -> String {
+    let host = cfg.host.trim();
+    let host = if host.is_empty() { "127.0.0.1" } else { host };
+    let host = match host {
+        "0.0.0.0" | "::" => "127.0.0.1",
+        other => other,
+    };
+    if host.contains(':') {
+        format!("http://[{host}]:{}", cfg.port)
+    } else {
+        format!("http://{host}:{}", cfg.port)
+    }
+}
+
+/// The old default config stored the built-in proxy as remote profile `local-default`.
+fn is_builtin_proxy_duplicate(profile: &ConnectionProfile, local_origin: &str) -> bool {
+    profile.id == "local-default"
+        && normalize_origin(&profile.origin)
+            .ok()
+            .is_some_and(|origin| origin == local_origin)
 }
 
 pub fn save_config(cfg: &AppConfig) -> Result<()> {
@@ -275,5 +409,100 @@ mod tests {
         assert_eq!(normalize_origin("https://127.0.0.1:444/mitm/").unwrap(), "https://127.0.0.1:444");
         assert_eq!(normalize_origin("http://localhost:7788").unwrap(), "http://localhost:7788");
         assert!(normalize_origin("ftp://example.com").is_err());
+    }
+
+    fn profile(id: &str, name: &str, origin: &str) -> ConnectionProfile {
+        ConnectionProfile {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            origin: origin.to_owned(),
+            username: "admin".to_owned(),
+            accept_invalid_certs: true,
+            is_embedded: false,
+        }
+    }
+
+    #[test]
+    fn font_scales_default_when_missing_from_config() {
+        let raw = r#"{"active_profile_id":"","profiles":[]}"#;
+        let cfg: AppConfig = serde_json::from_str(raw).unwrap();
+        assert!(cfg.font_scales.is_default());
+
+        let raw = r#"{"active_profile_id":"","profiles":[],"font_scales":{"detail":130}}"#;
+        let cfg: AppConfig = serde_json::from_str(raw).unwrap();
+        assert_eq!(cfg.font_scales.get(FontArea::Detail), 130);
+        assert_eq!(cfg.font_scales.get(FontArea::Records), FontScales::DEFAULT);
+    }
+
+    #[test]
+    fn font_scales_are_clamped() {
+        let mut scales = FontScales::default();
+        scales.set(FontArea::Sidebar, 10);
+        assert_eq!(scales.get(FontArea::Sidebar), FontScales::MIN);
+        scales.set(FontArea::Sidebar, 999);
+        assert_eq!(scales.get(FontArea::Sidebar), FontScales::MAX);
+
+        let cfg: AppConfig =
+            serde_json::from_str(r#"{"active_profile_id":"","profiles":[],"font_scales":{"toolbar":5}}"#).unwrap();
+        assert_eq!(cfg.font_scales.get(FontArea::Toolbar), FontScales::MIN);
+        assert!((cfg.font_scales.factor(FontArea::Toolbar) - 0.7 * FontScales::BASE_FACTOR).abs() < 1e-6);
+    }
+
+    #[test]
+    fn default_font_scale_renders_body_text_at_16px() {
+        let factor = FontScales::default().factor(FontArea::Records);
+        let body_text_px = 16.0 * 0.75 * factor;
+        assert!((body_text_px - 16.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn default_config_has_no_remote_profile() {
+        let cfg = AppConfig::default();
+        assert!(cfg.profiles.is_empty());
+        assert!(cfg.active_profile_id.is_empty());
+    }
+
+    #[test]
+    fn drops_seeded_builtin_proxy_from_remote_profiles() {
+        let mut cfg = AppConfig::default();
+        cfg.profiles
+            .push(profile("local-default", "本地代理 (7788)", "http://127.0.0.1:7788"));
+        cfg.profiles.push(profile("remote-1", "开发机", "https://10.0.0.8:444"));
+        cfg.active_profile_id = "local-default".to_owned();
+
+        let (cfg, changed) = prepare_config(cfg);
+
+        assert!(changed);
+        assert_eq!(cfg.profiles.len(), 1);
+        assert_eq!(cfg.profiles[0].id, "remote-1");
+        assert_eq!(cfg.active_profile_id, "remote-1");
+    }
+
+    #[test]
+    fn keeps_edited_local_default_that_points_elsewhere() {
+        let mut cfg = AppConfig::default();
+        cfg.profiles
+            .push(profile("local-default", "另一台", "http://192.168.1.9:7788"));
+        cfg.active_profile_id = "local-default".to_owned();
+
+        let (cfg, changed) = prepare_config(cfg);
+
+        assert!(!changed);
+        assert_eq!(cfg.profiles.len(), 1);
+        assert_eq!(cfg.active_profile_id, "local-default");
+    }
+
+    #[test]
+    fn clears_active_profile_when_only_the_builtin_duplicate_remains() {
+        let mut cfg = AppConfig::default();
+        cfg.profiles
+            .push(profile("local-default", "本地代理 (7788)", "http://127.0.0.1:7788/"));
+        cfg.active_profile_id = "local-default".to_owned();
+
+        let (cfg, changed) = prepare_config(cfg);
+
+        assert!(changed);
+        assert!(cfg.profiles.is_empty());
+        assert!(cfg.active_profile_id.is_empty());
     }
 }

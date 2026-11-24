@@ -11,7 +11,8 @@ pub enum TrayAction {
     ToggleCapture,
     ToggleSystemProxy,
     ToggleLocalProxy,
-    OpenSettings,
+    OpenConnections,
+    OpenPreferences,
     ToggleAutostart,
     Quit,
 }
@@ -41,7 +42,8 @@ impl TrayController {
         let id_capture = MenuId::new("mitm.capture");
         let id_sys_proxy = MenuId::new("mitm.sys_proxy");
         let id_local_proxy = MenuId::new("mitm.local_proxy");
-        let id_settings = MenuId::new("mitm.settings");
+        let id_connections = MenuId::new("mitm.connections");
+        let id_preferences = MenuId::new("mitm.preferences");
         let id_autostart = MenuId::new("mitm.autostart");
         let id_quit = MenuId::new("mitm.quit");
 
@@ -57,8 +59,9 @@ impl TrayController {
         let system_proxy_item =
             CheckMenuItem::with_id(id_sys_proxy.clone(), "接管系统代理", true, initial.system_proxy_enabled, None);
         let local_proxy_item =
-            CheckMenuItem::with_id(id_local_proxy.clone(), "内置本地代理", true, initial.local_proxy_running, None);
-        let settings_item = MenuItem::with_id(id_settings.clone(), "连接与本地代理设置…", true, None);
+            CheckMenuItem::with_id(id_local_proxy.clone(), "内置代理", true, initial.local_proxy_running, None);
+        let connections_item = MenuItem::with_id(id_connections.clone(), "连接…", true, None);
+        let preferences_item = MenuItem::with_id(id_preferences.clone(), "偏好设置…", true, None);
         let autostart_item = CheckMenuItem::with_id(
             id_autostart.clone(),
             "登录时自动启动（静默驻留）",
@@ -76,7 +79,8 @@ impl TrayController {
         menu.append(&system_proxy_item)?;
         menu.append(&local_proxy_item)?;
         menu.append(&PredefinedMenuItem::separator())?;
-        menu.append(&settings_item)?;
+        menu.append(&connections_item)?;
+        menu.append(&preferences_item)?;
         menu.append(&autostart_item)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&quit_item)?;
@@ -109,8 +113,10 @@ impl TrayController {
                 Some(TrayAction::ToggleSystemProxy)
             } else if event.id == id_local_proxy {
                 Some(TrayAction::ToggleLocalProxy)
-            } else if event.id == id_settings {
-                Some(TrayAction::OpenSettings)
+            } else if event.id == id_connections {
+                Some(TrayAction::OpenConnections)
+            } else if event.id == id_preferences {
+                Some(TrayAction::OpenPreferences)
             } else if event.id == id_autostart {
                 Some(TrayAction::ToggleAutostart)
             } else if event.id == id_quit {

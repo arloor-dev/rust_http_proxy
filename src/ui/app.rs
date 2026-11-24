@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use gpui::{
     AppContext as _, Context, Entity, FocusHandle, Focusable, ImageSource, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, Render, RenderImage, ScrollEvent, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, UniformListScrollHandle, Window, div, img, prelude::FluentBuilder as _, px,
-    uniform_list,
+    KeyDownEvent, ParentElement as _, Rems, Render, RenderImage, ScrollEvent, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, UniformListScrollHandle, Window, div, img,
+    prelude::FluentBuilder as _, px, uniform_list,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::Disableable as _;
@@ -29,13 +29,15 @@ use crate::model::{
     HostGroup, RecentProxyRequest, RecordDetail, RecordFilter, RecordSummary, Settings, SettingsPatch, Target,
     TlsErrorGroup,
 };
-use crate::profiles::{self, ActiveConnection, AppConfig};
+use crate::profiles::{self, ActiveConnection, AppConfig, FontArea};
 use crate::shell;
 use crate::system_proxy;
 use crate::ui::connection_modal::{ConnectionModalEvent, ConnectionModalView};
 use crate::ui::detail::{DetailEvent, DetailView};
+use crate::ui::preferences_modal::{PreferencesEvent, PreferencesView};
 use crate::ui::recent_requests::{RecentRequestsEvent, RecentRequestsView};
 use crate::ui::replay_modal::{ReplayModalEvent, ReplayModalView};
+use crate::ui::scaled::{rpx, scaled};
 use crate::ui::stub_rules::{StubRulesEvent, StubRulesView};
 use crate::ui::{badge_pill, capture_state_badge, method_badge, status_badge};
 use crate::url_groups::filter_url_groups;
@@ -50,6 +52,14 @@ const BODY_LIMITS: &[(usize, &str)] = &[
     (10_485_760, "10 MiB"),
 ];
 
+const RECORD_ROW_HEIGHT: Rems = rpx(30.);
+const COL_TIME: Rems = rpx(92.);
+const COL_CLIENT: Rems = rpx(112.);
+const COL_METHOD: Rems = rpx(58.);
+const COL_STATUS: Rems = rpx(48.);
+const COL_DURATION: Rems = rpx(58.);
+const COL_CAPTURE: Rems = rpx(54.);
+
 struct LightboxState {
     image: Arc<RenderImage>,
     width: u32,
@@ -60,6 +70,10 @@ struct LightboxState {
 enum ActiveModal {
     Connection {
         view: Entity<ConnectionModalView>,
+        _sub: Subscription,
+    },
+    Preferences {
+        view: Entity<PreferencesView>,
         _sub: Subscription,
     },
     RecentRequests {
@@ -75,6 +89,10 @@ enum ActiveModal {
         _sub: Subscription,
     },
     ConfirmClear,
+    ConfirmDeleteTarget {
+        id: i64,
+        suffix: String,
+    },
 }
 
 pub struct MitmDesktopApp {
@@ -105,6 +123,7 @@ pub struct MitmDesktopApp {
     history_dirty: bool,
     loading_more: bool,
     clearing_records: bool,
+    deleting_target: bool,
     active_record_id: Option<String>,
     show_detail: bool,
     error: Option<String>,
@@ -156,13 +175,13 @@ impl MitmDesktopApp {
 
         let connection = if let Some(local_conn) = local_proxy::active_connection() {
             local_conn
-        } else {
-            let active_profile = config
-                .profiles
-                .iter()
-                .find(|p| p.id == config.active_profile_id)
-                .cloned()
-                .unwrap_or_else(|| config.profiles[0].clone());
+        } else if let Some(active_profile) = config
+            .profiles
+            .iter()
+            .find(|p| p.id == config.active_profile_id)
+            .cloned()
+            .or_else(|| config.profiles.first().cloned())
+        {
             let password = profiles::load_password(&active_profile.id, config.use_system_keychain);
             ActiveConnection {
                 name: active_profile.name,
@@ -172,7 +191,17 @@ impl MitmDesktopApp {
                 accept_invalid_certs: active_profile.accept_invalid_certs,
                 embedded: None,
             }
+        } else {
+            ActiveConnection {
+                name: "未连接".to_owned(),
+                origin: String::new(),
+                username: String::new(),
+                password: String::new(),
+                accept_invalid_certs: true,
+                embedded: None,
+            }
         };
+        let should_connect = connection.embedded.is_some() || !connection.origin.is_empty();
 
         let max_records_input = cx.new(|cx| InputState::new(window, cx).placeholder("1000").default_value("1000"));
         let new_target_input = cx.new(|cx| InputState::new(window, cx).placeholder("example.com").clean_on_escape());
@@ -286,6 +315,7 @@ impl MitmDesktopApp {
             history_dirty: false,
             loading_more: false,
             clearing_records: false,
+            deleting_target: false,
             active_record_id: None,
             show_detail: false,
             error: None,
@@ -314,7 +344,9 @@ impl MitmDesktopApp {
         };
 
         window.focus(&app.focus_handle, cx);
-        app.connect(connection, window, cx);
+        if should_connect {
+            app.connect(connection, window, cx);
+        }
         app.start_periodic_meta_poll(window, cx);
         app
     }
@@ -329,8 +361,12 @@ impl MitmDesktopApp {
         shell::update_tray_mirror(enabled, locked, self.connection.origin.clone(), cx);
     }
 
-    pub fn open_settings_from_shell(&mut self, local_tab: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_connection_modal(local_tab, window, cx);
+    pub fn open_connection_from_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_connection_modal(window, cx);
+    }
+
+    pub fn open_preferences_from_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_preferences_modal(window, cx);
     }
 
     pub fn refresh_from_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -346,12 +382,13 @@ impl MitmDesktopApp {
         self.search_input.update(cx, |s, cx| s.focus(window, cx));
     }
 
-    pub fn open_clear_confirm_from_shell(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_clear_confirm_from_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.records_total == 0 {
             self.show_toast("当前没有可清空的记录".to_owned(), cx);
             return;
         }
         self.modal = Some(ActiveModal::ConfirmClear);
+        self.focus_root(window, cx);
         cx.notify();
     }
 
@@ -408,11 +445,11 @@ impl MitmDesktopApp {
         match result {
             Ok(Some(conn)) => {
                 self.connect(conn, window, cx);
-                self.show_toast("内置本地代理已启动（内存直连）".to_owned(), cx);
+                self.show_toast("内置代理已启动".to_owned(), cx);
             }
             Ok(None) => {
                 self.live = false;
-                self.show_toast("已停止内置本地代理".to_owned(), cx);
+                self.show_toast("已停止内置代理".to_owned(), cx);
                 cx.notify();
             }
             Err(err) => {
@@ -1032,23 +1069,41 @@ impl MitmDesktopApp {
         .detach();
     }
 
+    fn confirm_delete_target(&mut self, id: i64, suffix: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.modal = Some(ActiveModal::ConfirmDeleteTarget { id, suffix });
+        self.focus_root(window, cx);
+        cx.notify();
+    }
+
     fn delete_target(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
         };
+        if self.deleting_target {
+            return;
+        }
+        self.deleting_target = true;
+        cx.notify();
         let window_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
             let res = crate::runtime::spawn(async move { client.delete_target(id).await }).await;
             let _ = window_handle.update(cx, |_, window, cx| {
-                let _ = this.update(cx, |this, cx| match res {
-                    Ok(Ok(())) => {
-                        this.refresh_meta(window, cx);
-                        this.show_toast("已删除目标后缀".to_owned(), cx);
+                let _ = this.update(cx, |this, cx| {
+                    this.deleting_target = false;
+                    match res {
+                        Ok(Ok(())) => {
+                            if matches!(this.modal, Some(ActiveModal::ConfirmDeleteTarget { id: pending, .. }) if pending == id)
+                            {
+                                this.modal = None;
+                            }
+                            this.refresh_meta(window, cx);
+                            this.show_toast("已删除目标后缀".to_owned(), cx);
+                        }
+                        Ok(Err(err)) | Err(err) => {
+                            this.error = Some(err.to_string());
+                        }
                     }
-                    Ok(Err(err)) | Err(err) => {
-                        this.error = Some(err.to_string());
-                        cx.notify();
-                    }
+                    cx.notify();
                 });
             });
         })
@@ -1142,12 +1197,45 @@ impl MitmDesktopApp {
         .detach();
     }
 
-    fn open_connection_modal(&mut self, initial_local_tab: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_preferences_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let cfg = self.config.clone();
-        let view = cx.new(|cx| ConnectionModalView::new(cfg, initial_local_tab, window, cx));
+        let remote_origin = self
+            .connection
+            .embedded
+            .is_none()
+            .then(|| self.connection.origin.clone())
+            .filter(|origin| !origin.is_empty());
+        let view = cx.new(|cx| PreferencesView::new(cfg, remote_origin, cx));
+        window.focus(&view.focus_handle(cx), cx);
+        let sub = cx.subscribe_in(&view, window, |this, _, ev: &PreferencesEvent, window, cx| match ev {
+            PreferencesEvent::Close => {
+                this.modal = None;
+                this.focus_root(window, cx);
+                cx.notify();
+            }
+            PreferencesEvent::ConfigUpdated(cfg) => {
+                this.config = (**cfg).clone();
+                cx.notify();
+            }
+            PreferencesEvent::SystemProxyChanged => {
+                this.sync_tray(cx);
+                cx.notify();
+            }
+        });
+        self.modal = Some(ActiveModal::Preferences { view, _sub: sub });
+        cx.notify();
+    }
+
+    fn open_connection_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cfg = self.config.clone();
+        let connected_embedded = self.connection.embedded.is_some();
+        let view = cx.new(|cx| ConnectionModalView::new(cfg, connected_embedded, window, cx));
+        // Move focus off main-window inputs: their `clean_on_escape` would otherwise consume Esc.
+        window.focus(&view.focus_handle(cx), cx);
         let sub = cx.subscribe_in(&view, window, |this, _, ev: &ConnectionModalEvent, window, cx| match ev {
             ConnectionModalEvent::Close => {
                 this.modal = None;
+                this.focus_root(window, cx);
                 cx.notify();
             }
             ConnectionModalEvent::ConfigUpdated(cfg) => {
@@ -1160,6 +1248,10 @@ impl MitmDesktopApp {
             ConnectionModalEvent::LocalProxyChanged => {
                 this.sync_tray(cx);
                 cx.notify();
+            }
+            ConnectionModalEvent::OpenPreferences => {
+                // Defer so the connection modal's subscription is not dropped while it is dispatching.
+                cx.defer_in(window, |this, window, cx| this.open_preferences_modal(window, cx));
             }
         });
         self.modal = Some(ActiveModal::Connection { view, _sub: sub });
@@ -1271,6 +1363,7 @@ impl Render for MitmDesktopApp {
             )
         };
         let tls_error_total: i64 = self.tls_errors.iter().map(|g| g.count).sum();
+        let font_scales = self.config.font_scales;
 
         div()
             .id("mitm-desktop-root")
@@ -1285,6 +1378,7 @@ impl Render for MitmDesktopApp {
                     }
                     if this.modal.is_some() {
                         this.modal = None;
+                        this.focus_root(window, cx);
                         cx.notify();
                         return;
                     }
@@ -1320,149 +1414,154 @@ impl Render for MitmDesktopApp {
             .flex_col()
             .bg(bg)
             .text_color(fg)
-            .child(self.render_control_strip(tls_error_total, cx))
-            .when_some(self.error.clone(), |el, err| {
-                el.child(
-                    div()
-                        .px(px(12.))
-                        .py(px(6.))
-                        .bg(danger.opacity(0.15))
-                        .border_b_1()
-                        .border_color(danger.opacity(0.35))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_xs()
-                        .text_color(danger)
-                        .child(err)
-                        .child(
-                            Button::new("err-dismiss")
-                                .xsmall()
-                                .ghost()
-                                .label("×")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.error = None;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
-            .when(self.show_tls_errors && tls_error_total > 0, |el| {
-                el.child(
-                    div()
-                        .px(px(12.))
-                        .py(px(8.))
-                        .bg(warning.opacity(0.12))
-                        .border_b_1()
-                        .border_color(border)
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .child(
+            .child(
+                scaled(font_scales.factor(FontArea::Toolbar))
+                    .flex()
+                    .flex_col()
+                    .child(self.render_control_strip(tls_error_total, cx))
+                    .when_some(self.error.clone(), |el, err| {
+                        el.child(
                             div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .child("CA 未信任错误 · 按域名 + 客户端 IP 聚合"),
-                                )
-                                .child(
-                                    Button::new("tls-err-close")
-                                        .xsmall()
-                                        .ghost()
-                                        .label("×")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.show_tls_errors = false;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                        .children(self.tls_errors.iter().map(|g| {
-                            div()
+                                .px(px(12.))
+                                .py(px(6.))
+                                .bg(danger.opacity(0.15))
+                                .border_b_1()
+                                .border_color(danger.opacity(0.35))
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .text_xs()
-                                .child(format!("{} · {}", g.authority, g.client_ip))
+                                .text_color(danger)
+                                .child(err)
+                                .child(
+                                    Button::new("err-dismiss")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("×")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.error = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    })
+                    .when(self.show_tls_errors && tls_error_total > 0, |el| {
+                        el.child(
+                            div()
+                                .px(px(12.))
+                                .py(px(8.))
+                                .bg(warning.opacity(0.12))
+                                .border_b_1()
+                                .border_color(border)
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
                                 .child(
                                     div()
                                         .flex()
-                                        .gap(px(10.))
+                                        .items_center()
+                                        .justify_between()
                                         .child(
                                             div()
+                                                .text_xs()
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .child(format!("{} 次", g.count)),
+                                                .child("CA 未信任错误 · 按域名 + 客户端 IP 聚合"),
                                         )
-                                        .child(div().text_color(muted).child(format_time(g.last_seen_ms))),
+                                        .child(Button::new("tls-err-close").xsmall().ghost().label("×").on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.show_tls_errors = false;
+                                                cx.notify();
+                                            }),
+                                        )),
                                 )
-                        })),
-                )
-            })
-            .when(self.show_body_limit_menu, |el| {
-                let current_limit = self.settings.as_ref().map(|s| s.body_limit_bytes).unwrap_or(1_048_576);
-                el.child(
-                    div()
-                        .px(px(12.))
-                        .py(px(6.))
-                        .bg(secondary.opacity(0.6))
-                        .border_b_1()
-                        .border_color(border)
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(div().text_xs().text_color(muted).child("选择单条 Body 抓取上限："))
-                        .children(BODY_LIMITS.iter().map(|&(bytes, label)| {
-                            let active = current_limit == bytes;
-                            Button::new(SharedString::from(format!("blim-{bytes}")))
-                                .xsmall()
-                                .label(label)
-                                .when(active, |b| b.primary())
-                                .when(!active, |b| b.outline())
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.show_body_limit_menu = false;
-                                    this.patch_settings(
-                                        SettingsPatch {
-                                            body_limit_bytes: Some(bytes),
-                                            ..Default::default()
-                                        },
-                                        window,
-                                        cx,
-                                    );
-                                }))
-                        })),
-                )
-            })
+                                .children(self.tls_errors.iter().map(|g| {
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .text_xs()
+                                        .child(format!("{} · {}", g.authority, g.client_ip))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .gap(px(10.))
+                                                .child(
+                                                    div()
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .child(format!("{} 次", g.count)),
+                                                )
+                                                .child(div().text_color(muted).child(format_time(g.last_seen_ms))),
+                                        )
+                                })),
+                        )
+                    })
+                    .when(self.show_body_limit_menu, |el| {
+                        let current_limit = self.settings.as_ref().map(|s| s.body_limit_bytes).unwrap_or(1_048_576);
+                        el.child(
+                            div()
+                                .px(px(12.))
+                                .py(px(6.))
+                                .bg(secondary.opacity(0.6))
+                                .border_b_1()
+                                .border_color(border)
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(div().text_xs().text_color(muted).child("选择单条 Body 抓取上限："))
+                                .children(BODY_LIMITS.iter().map(|&(bytes, label)| {
+                                    let active = current_limit == bytes;
+                                    Button::new(SharedString::from(format!("blim-{bytes}")))
+                                        .xsmall()
+                                        .label(label)
+                                        .when(active, |b| b.primary())
+                                        .when(!active, |b| b.outline())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.show_body_limit_menu = false;
+                                            this.patch_settings(
+                                                SettingsPatch {
+                                                    body_limit_bytes: Some(bytes),
+                                                    ..Default::default()
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                })),
+                        )
+                    }),
+            )
             .child(
                 // Main three-pane resizable workspace
                 div().flex_1().overflow_hidden().child(
                     h_resizable("mitm-workspace")
                         .child(
-                            resizable_panel()
-                                .size(px(260.))
-                                .size_range(px(190.)..px(460.))
-                                .child(self.render_sidebar(cx)),
+                            resizable_panel().size(px(260.)).size_range(px(190.)..px(460.)).child(
+                                scaled(font_scales.factor(FontArea::Sidebar))
+                                    .size_full()
+                                    .child(self.render_sidebar(cx)),
+                            ),
                         )
                         .child(
-                            resizable_panel()
-                                .size_range(px(360.)..px(2400.))
-                                .child(self.render_records_panel(cx)),
+                            resizable_panel().size_range(px(360.)..px(2400.)).child(
+                                scaled(font_scales.factor(FontArea::Records))
+                                    .size_full()
+                                    .child(self.render_records_panel(cx)),
+                            ),
                         )
                         .when(self.show_detail, |group| {
                             group.child(
-                                resizable_panel()
-                                    .size(px(520.))
-                                    .size_range(px(340.)..px(900.))
-                                    .child(self.detail_view.clone()),
+                                resizable_panel().size(px(520.)).size_range(px(340.)..px(900.)).child(
+                                    scaled(font_scales.factor(FontArea::Detail))
+                                        .size_full()
+                                        .child(self.detail_view.clone()),
+                                ),
                             )
                         }),
                 ),
             )
             .when_some(self.toast.clone(), |el, msg| {
                 el.child(
-                    div()
+                    scaled(font_scales.factor(FontArea::Dialogs))
                         .absolute()
                         .bottom(px(16.))
                         .right(px(16.))
@@ -1532,10 +1631,9 @@ impl MitmDesktopApp {
                             .small()
                             .outline()
                             .label(format!("🔌 {}", self.connection.name))
-                            .tooltip(format!("当前服务：{}（点击管理连接与本地代理）", self.connection.origin))
+                            .tooltip(format!("当前连接：{}（点击切换或管理连接）", self.connection.origin))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                let open_local = this.connection.embedded.is_some();
-                                this.open_connection_modal(open_local, window, cx);
+                                this.open_connection_modal(window, cx);
                             })),
                     )
                     .child(
@@ -1572,7 +1670,7 @@ impl MitmDesktopApp {
                             .items_center()
                             .gap(px(4.))
                             .child(div().text_xs().text_color(muted).child("留存"))
-                            .child(div().w(px(72.)).child(Input::new(&self.max_records_input).xsmall()))
+                            .child(div().w(rpx(72.)).child(Input::new(&self.max_records_input).xsmall()))
                             .when(self.max_records_dirty, |d| {
                                 d.child(Button::new("btn-apply-max").xsmall().primary().label("应用").on_click(
                                     cx.listener(|this, _, _, cx| {
@@ -1663,8 +1761,9 @@ impl MitmDesktopApp {
                             .ghost()
                             .disabled(self.records_total == 0)
                             .label("清空记录")
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.modal = Some(ActiveModal::ConfirmClear);
+                                this.focus_root(window, cx);
                                 cx.notify();
                             })),
                     )
@@ -1676,6 +1775,16 @@ impl MitmDesktopApp {
                             .tooltip("切换明暗主题")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.toggle_theme(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("btn-preferences")
+                            .xsmall()
+                            .ghost()
+                            .label("⚙")
+                            .tooltip("偏好设置")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_preferences_modal(window, cx);
                             })),
                     ),
             )
@@ -1744,7 +1853,7 @@ impl MitmDesktopApp {
                     .child(
                         div()
                             .id("targets-scroll")
-                            .max_h(px(180.))
+                            .max_h(rpx(180.))
                             .overflow_y_scrollbar()
                             .flex()
                             .flex_col()
@@ -1803,14 +1912,16 @@ impl MitmDesktopApp {
                                             })),
                                     )
                                     .when(!target.cli_managed, |d| {
+                                        let suf_delete = target.suffix.clone();
                                         d.child(
                                             Button::new(SharedString::from(format!("tgt-del-{tid}")))
                                                 .xsmall()
                                                 .ghost()
                                                 .danger()
                                                 .label("×")
+                                                .tooltip(format!("删除 {}", target.suffix))
                                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.delete_target(tid, window, cx);
+                                                    this.confirm_delete_target(tid, suf_delete.clone(), window, cx);
                                                 })),
                                         )
                                     })
@@ -1992,17 +2103,17 @@ impl MitmDesktopApp {
                             .child(
                                 div()
                                     .flex_1()
-                                    .min_w(px(160.))
+                                    .min_w(rpx(160.))
                                     .child(Input::new(&self.search_input).xsmall().cleanable(true)),
                             )
                             .child(
                                 div()
-                                    .w(px(115.))
+                                    .w(rpx(115.))
                                     .child(Input::new(&self.client_ip_input).xsmall().cleanable(true)),
                             )
                             .child(
                                 div()
-                                    .w(px(74.))
+                                    .w(rpx(74.))
                                     .child(Input::new(&self.status_input).xsmall().cleanable(true)),
                             )
                             .child(div().flex().gap(px(2.)).children(METHODS.iter().map(|&m| {
@@ -2130,13 +2241,13 @@ impl MitmDesktopApp {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(div().w(px(92.)).child("时间"))
-                    .child(div().w(px(112.)).child("客户端"))
-                    .child(div().w(px(58.)).child("方法"))
-                    .child(div().flex_1().child("URL"))
-                    .child(div().w(px(48.)).child("状态"))
-                    .child(div().w(px(58.)).child("耗时"))
-                    .child(div().w(px(54.)).child("抓取")),
+                    .child(div().w(COL_TIME).flex_shrink_0().child("时间"))
+                    .child(div().w(COL_CLIENT).flex_shrink_0().child("客户端"))
+                    .child(div().w(COL_METHOD).flex_shrink_0().child("方法"))
+                    .child(div().flex_1().min_w_0().child("URL"))
+                    .child(div().w(COL_STATUS).flex_shrink_0().child("状态"))
+                    .child(div().w(COL_DURATION).flex_shrink_0().child("耗时"))
+                    .child(div().w(COL_CAPTURE).flex_shrink_0().child("抓取")),
             )
             .child(if record_count == 0 {
                 div()
@@ -2187,7 +2298,8 @@ impl MitmDesktopApp {
                                         };
                                         div()
                                             .id(SharedString::from(format!("rec-row-{idx}")))
-                                            .h(px(30.))
+                                            .w_full()
+                                            .h(RECORD_ROW_HEIGHT)
                                             .px(px(10.))
                                             .border_b_1()
                                             .border_color(border.opacity(0.45))
@@ -2207,14 +2319,16 @@ impl MitmDesktopApp {
                                             .text_xs()
                                             .child(
                                                 div()
-                                                    .w(px(92.))
+                                                    .w(COL_TIME)
+                                                    .flex_shrink_0()
                                                     .text_color(muted)
                                                     .truncate()
                                                     .child(format_time(rec.started_at_ms)),
                                             )
                                             .child(
                                                 div()
-                                                    .w(px(112.))
+                                                    .w(COL_CLIENT)
+                                                    .flex_shrink_0()
                                                     .truncate()
                                                     .text_color(muted)
                                                     .on_mouse_down(
@@ -2228,31 +2342,53 @@ impl MitmDesktopApp {
                                                     )
                                                     .child(format_client_addr(&rec.client_ip, rec.client_port)),
                                             )
-                                            .child(div().w(px(58.)).child(method_badge(&rec.method, cx)))
+                                            .child(
+                                                div()
+                                                    .w(COL_METHOD)
+                                                    .flex_shrink_0()
+                                                    .child(method_badge(&rec.method, cx)),
+                                            )
                                             .child(
                                                 div()
                                                     .flex_1()
+                                                    .min_w_0()
                                                     .overflow_hidden()
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(2.))
                                                     .child(
                                                         div()
+                                                            .min_w_0()
                                                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                            .whitespace_nowrap()
+                                                            .truncate()
                                                             .child(rec.host.clone()),
                                                     )
-                                                    .child(div().text_color(muted).truncate().child(path_query)),
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .text_color(muted)
+                                                            .truncate()
+                                                            .child(path_query),
+                                                    ),
                                             )
-                                            .child(div().w(px(48.)).child(status_badge(rec.status, cx)))
+                                            .child(
+                                                div().w(COL_STATUS).flex_shrink_0().child(status_badge(rec.status, cx)),
+                                            )
                                             .child(
                                                 div()
-                                                    .w(px(58.))
+                                                    .w(COL_DURATION)
+                                                    .flex_shrink_0()
                                                     .text_color(muted)
                                                     .truncate()
                                                     .child(format_duration(rec.duration_ms)),
                                             )
-                                            .child(div().w(px(54.)).child(capture_state_badge(&rec.capture_state, cx)))
+                                            .child(
+                                                div()
+                                                    .w(COL_CAPTURE)
+                                                    .flex_shrink_0()
+                                                    .child(capture_state_badge(&rec.capture_state, cx)),
+                                            )
                                     })
                                     .collect()
                             }),
@@ -2336,62 +2472,62 @@ impl MitmDesktopApp {
 
         let inner = match modal {
             ActiveModal::Connection { view, .. } => view.clone().into_any_element(),
+            ActiveModal::Preferences { view, .. } => view.clone().into_any_element(),
             ActiveModal::RecentRequests { view, .. } => view.clone().into_any_element(),
             ActiveModal::StubRules { view, .. } => view.clone().into_any_element(),
             ActiveModal::Replay { view, .. } => view.clone().into_any_element(),
-            ActiveModal::ConfirmClear => div()
-                .w(px(440.))
-                .bg(theme.background)
-                .border_1()
-                .border_color(theme.border)
-                .rounded(px(10.))
-                .shadow_lg()
-                .p(px(18.))
-                .flex()
-                .flex_col()
-                .gap(px(12.))
-                .child(
-                    div()
-                        .text_base()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child("清空所有 MITM 明文记录？"),
-                )
-                .child(div().text_sm().text_color(theme.muted_foreground).child(format!(
-                    "将删除数据库中的全部 {} 条明文抓取记录，此操作不可撤销。已配置的解密域名后缀与 Stub 规则会保留。",
-                    self.records_total
-                )))
-                .child(
+            ActiveModal::ConfirmClear => self.render_confirm_card(
+                "清空所有 MITM 明文记录？",
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(format!(
+                        "将删除数据库中的全部 {} 条明文抓取记录，此操作不可撤销。已配置的解密域名后缀与 Stub 规则会保留。",
+                        self.records_total
+                    ))
+                    .into_any_element(),
+                "clr",
+                if self.clearing_records {
+                    "清空中…"
+                } else {
+                    "确认清空"
+                },
+                self.clearing_records,
+                |this, window, cx| this.clear_all_records(window, cx),
+                cx,
+            ),
+            ActiveModal::ConfirmDeleteTarget { id, suffix } => {
+                let id = *id;
+                self.render_confirm_card(
+                    "删除解密域名后缀？",
                     div()
                         .flex()
-                        .justify_end()
-                        .gap(px(8.))
+                        .flex_col()
+                        .gap(px(6.))
                         .child(
-                            Button::new("clr-cancel")
-                                .small()
-                                .outline()
-                                .disabled(self.clearing_records)
-                                .label("取消")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.modal = None;
-                                    cx.notify();
-                                })),
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(suffix.clone()),
                         )
                         .child(
-                            Button::new("clr-ok")
-                                .small()
-                                .danger()
-                                .loading(self.clearing_records)
-                                .label(if self.clearing_records {
-                                    "清空中…"
-                                } else {
-                                    "确认清空"
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.clear_all_records(window, cx);
-                                })),
-                        ),
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child("删除后，此后缀不再用于新连接的解密匹配。已建立的连接和 Stub 规则保留。"),
+                        )
+                        .into_any_element(),
+                    "tgt-del",
+                    if self.deleting_target {
+                        "删除中…"
+                    } else {
+                        "确认删除"
+                    },
+                    self.deleting_target,
+                    move |this, window, cx| this.delete_target(id, window, cx),
+                    cx,
                 )
-                .into_any_element(),
+            }
         };
 
         Some(
@@ -2405,10 +2541,11 @@ impl MitmDesktopApp {
                 .justify_center()
                 .on_mouse_down(
                     gpui::MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
+                    cx.listener(|this, _, window, cx| {
                         // Close confirm/recent/connection/replay on backdrop click; keep StubRules guarded.
                         if !matches!(this.modal, Some(ActiveModal::StubRules { .. })) {
                             this.modal = None;
+                            this.focus_root(window, cx);
                             cx.notify();
                         }
                     }),
@@ -2418,10 +2555,58 @@ impl MitmDesktopApp {
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
-                        .child(inner),
+                        .child(scaled(self.config.font_scales.factor(FontArea::Dialogs)).child(inner)),
                 )
                 .into_any_element(),
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_confirm_card(
+        &self, title: &'static str, body: gpui::AnyElement, id_prefix: &'static str, ok_label: &'static str,
+        busy: bool, on_ok: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static, cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = cx.theme();
+        div()
+            .w(rpx(440.))
+            .bg(theme.background)
+            .border_1()
+            .border_color(theme.border)
+            .rounded(px(10.))
+            .shadow_lg()
+            .p(px(18.))
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(div().text_base().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+            .child(body)
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        Button::new(SharedString::from(format!("{id_prefix}-cancel")))
+                            .small()
+                            .outline()
+                            .disabled(busy)
+                            .label("取消")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.modal = None;
+                                this.focus_root(window, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("{id_prefix}-ok")))
+                            .small()
+                            .danger()
+                            .loading(busy)
+                            .label(ok_label)
+                            .on_click(cx.listener(move |this, _, window, cx| on_ok(this, window, cx))),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn render_lightbox(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {

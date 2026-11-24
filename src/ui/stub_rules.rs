@@ -22,6 +22,7 @@ use crate::model::{
 };
 use crate::rules_util::{describe_verdict, exact_rule_url, parse_exact_url, regex_from_exact_url, summarize_match};
 use crate::ui::badge_pill;
+use crate::ui::scaled::{modal_max_size, mono_text_size, rpx};
 
 const STATUS_PRESETS: &[u16] = &[200, 204, 400, 401, 403, 404, 500, 502];
 const NO_BODY_STATUS: &[u16] = &[204, 205, 304];
@@ -706,6 +707,7 @@ impl Render for StubRulesView {
         let border = theme.border;
         let muted = theme.muted_foreground;
         let dark = theme.is_dark();
+        let max_size = modal_max_size(window);
 
         let probing = !self.probe_input.read(cx).value().trim().is_empty();
         let reorderable = !self.list_busy && !probing;
@@ -760,8 +762,10 @@ impl Render for StubRulesView {
             }))
             .flex()
             .flex_col()
-            .w(px(1080.))
-            .h(px(720.))
+            .w(rpx(1080.))
+            .h(rpx(720.))
+            .max_w(max_size.width)
+            .max_h(max_size.height)
             .bg(theme.background)
             .border_1()
             .border_color(border)
@@ -781,22 +785,26 @@ impl Render for StubRulesView {
                     .border_color(border)
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap(px(10.))
                             .child(
                                 div()
+                                    .flex_none()
                                     .text_base()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .child("Stub 规则"),
                             )
-                            .child(div().text_xs().text_color(muted).child(
+                            .child(div().min_w_0().text_xs().text_color(muted).child(
                                 "按顺序拦截 HTTPS 请求：返回静态响应、转发到替代上游，或修改 Header",
                             )),
                     )
                     .child(
                         div()
                             .flex()
+                            .flex_none()
                             .items_center()
                             .gap(px(6.))
                             .child(
@@ -851,14 +859,18 @@ impl Render for StubRulesView {
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap(px(12.))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .text_sm()
                                 .child("当前规则有尚未保存的更改，离开后这些修改将丢失。"),
                         )
                         .child(
                             div()
                                 .flex()
+                                .flex_none()
                                 .gap(px(6.))
                                 .child(
                                     Button::new("stub-discard-cancel")
@@ -919,7 +931,8 @@ impl StubRulesView {
         let active_bg = theme.accent;
 
         div()
-            .w(px(370.))
+            .w(rpx(370.))
+            .flex_none()
             .border_r_1()
             .border_color(border)
             .flex()
@@ -937,6 +950,7 @@ impl StubRulesView {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .child(Input::new(&self.probe_input).small().cleanable(true)),
                     )
                     .child(
@@ -1845,8 +1859,12 @@ impl StubRulesView {
                                         )
                                         .child(
                                             div()
-                                                .h(px(170.))
-                                                .child(Editor::new(&self.body_editor).h(px(170.))),
+                                                .h(rpx(170.))
+                                                .child(
+                                                    Editor::new(&self.body_editor)
+                                                        .h(rpx(170.))
+                                                        .text_size(mono_text_size(cx)),
+                                                ),
                                         ),
                                 )
                             })
@@ -2050,13 +2068,14 @@ impl StubRulesView {
                                 }))
                         }),
                     ))
-                    .child(div().w(px(140.)).child(Input::new(&row.name).xsmall()))
+                    .child(div().w(rpx(140.)).flex_none().child(Input::new(&row.name).xsmall()))
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .child(Input::new(&row.value).xsmall().disabled(is_remove)),
                     )
-                    .child(div().w(px(110.)).child(Input::new(&row.note).xsmall()))
+                    .child(div().w(rpx(110.)).flex_none().child(Input::new(&row.note).xsmall()))
                     .child(
                         Button::new(SharedString::from(format!("hdr-rm-{prefix}-{idx}")))
                             .xsmall()

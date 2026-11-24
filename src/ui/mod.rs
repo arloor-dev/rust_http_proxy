@@ -1,14 +1,21 @@
 pub mod app;
 pub mod connection_modal;
 pub mod detail;
+pub mod preferences_modal;
 pub mod recent_requests;
 pub mod replay_modal;
+pub mod scaled;
 pub mod stub_rules;
 
 use std::sync::Arc;
 
-use gpui::{App, Div, Hsla, IntoElement, ParentElement as _, RenderImage, SharedString, Styled as _, div, hsla, px};
+use gpui::{
+    App, Div, ElementId, Hsla, IntoElement, ParentElement as _, RenderImage, SharedString, Styled as _, Window, div,
+    hsla, px,
+};
 use gpui_component::ActiveTheme as _;
+use gpui_component::Sizable as _;
+use gpui_component::switch::Switch;
 
 use crate::format::{StatusTone, format_capture_state, status_tone};
 
@@ -132,6 +139,51 @@ pub fn capture_state_badge(state: &str, cx: &App) -> impl IntoElement {
     let dark = cx.theme().is_dark();
     let (bg, fg) = capture_state_colors(state, dark);
     badge_pill(format_capture_state(state).to_owned(), bg, fg)
+}
+
+pub fn form_row(label: impl Into<SharedString>, control: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(
+            div()
+                .text_xs()
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .child(label.into()),
+        )
+        .child(control)
+}
+
+pub fn pref_switch_row(
+    id: impl Into<ElementId>, title: impl Into<SharedString>, subtitle: impl Into<SharedString>, checked: bool,
+    muted: Hsla, on_change: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .child(title.into()),
+                )
+                .child(div().text_xs().text_color(muted).child(subtitle.into())),
+        )
+        .child(
+            div()
+                .flex_none()
+                .child(Switch::new(id).small().checked(checked).on_change(on_change)),
+        )
 }
 
 /// Decode a base64 image string into a GPUI `RenderImage` (converting RGBA -> BGRA for Metal/GPUI).

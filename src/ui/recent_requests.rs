@@ -14,6 +14,7 @@ use gpui_component::scroll::ScrollableElement as _;
 use crate::format::format_time;
 use crate::model::{RecentProxyRequest, Target};
 use crate::ui::method_badge;
+use crate::ui::scaled::{modal_max_size, rpx};
 use crate::url_groups::domain_suffixes;
 
 #[derive(Clone, Debug)]
@@ -64,10 +65,11 @@ impl RecentRequestsView {
 }
 
 impl Render for RecentRequestsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let border = theme.border;
         let muted = theme.muted_foreground;
+        let max_size = modal_max_size(window);
         let query = self.filter_input.read(cx).value().trim().to_ascii_lowercase();
         let existing: HashSet<String> = self.targets.iter().map(|t| t.suffix.clone()).collect();
         let filtered: Vec<&RecentProxyRequest> = if query.is_empty() {
@@ -87,8 +89,10 @@ impl Render for RecentRequestsView {
         div()
             .flex()
             .flex_col()
-            .w(px(780.))
-            .h(px(580.))
+            .w(rpx(780.))
+            .h(rpx(580.))
+            .max_w(max_size.width)
+            .max_h(max_size.height)
             .bg(theme.background)
             .border_1()
             .border_color(border)
@@ -107,6 +111,8 @@ impl Render for RecentRequestsView {
                     .border_color(border)
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(2.))
@@ -128,11 +134,12 @@ impl Render for RecentRequestsView {
                     .child(
                         div()
                             .flex()
+                            .flex_none()
                             .items_center()
                             .gap(px(8.))
                             .child(
                                 div()
-                                    .w(px(220.))
+                                    .w(rpx(220.))
                                     .child(Input::new(&self.filter_input).small().cleanable(true)),
                             )
                             .child(
@@ -227,34 +234,44 @@ impl Render for RecentRequestsView {
                                     .items_center()
                                     .justify_between()
                                     .gap(px(8.))
-                                    .child(div().flex().flex_wrap().items_center().gap(px(4.)).children(
-                                        suffixes.into_iter().enumerate().map(|(i, suf)| {
-                                            let is_sel = suf == selected_suffix;
-                                            let label = if i == 0 { format!("{suf} (精确)") } else { suf.clone() };
-                                            let suf_click = suf.clone();
-                                            Button::new(SharedString::from(format!("rec-suf-{req_id}-{i}")))
-                                                .xsmall()
-                                                .label(label)
-                                                .when(is_sel, |b| b.primary())
-                                                .when(!is_sel, |b| b.outline())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.selections.insert(req_id, suf_click.clone());
-                                                    cx.notify();
-                                                }))
-                                        }),
-                                    ))
                                     .child(
-                                        Button::new(SharedString::from(format!("rec-add-{req_id}")))
-                                            .small()
-                                            .when(!already_added, |b| b.primary())
-                                            .when(already_added, |b| b.ghost())
-                                            .disabled(add_suffix.is_empty() || already_added)
-                                            .label(if already_added { "已添加" } else { "加入目标" })
-                                            .on_click(cx.listener(move |_, _, _, cx| {
-                                                if !add_suffix.is_empty() {
-                                                    cx.emit(RecentRequestsEvent::AddTarget(add_suffix.clone()));
-                                                }
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .children(suffixes.into_iter().enumerate().map(|(i, suf)| {
+                                                let is_sel = suf == selected_suffix;
+                                                let label =
+                                                    if i == 0 { format!("{suf} (精确)") } else { suf.clone() };
+                                                let suf_click = suf.clone();
+                                                Button::new(SharedString::from(format!("rec-suf-{req_id}-{i}")))
+                                                    .xsmall()
+                                                    .label(label)
+                                                    .when(is_sel, |b| b.primary())
+                                                    .when(!is_sel, |b| b.outline())
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.selections.insert(req_id, suf_click.clone());
+                                                        cx.notify();
+                                                    }))
                                             })),
+                                    )
+                                    .child(
+                                        div().flex_none().child(
+                                            Button::new(SharedString::from(format!("rec-add-{req_id}")))
+                                                .small()
+                                                .when(!already_added, |b| b.primary())
+                                                .when(already_added, |b| b.ghost())
+                                                .disabled(add_suffix.is_empty() || already_added)
+                                                .label(if already_added { "已添加" } else { "加入目标" })
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    if !add_suffix.is_empty() {
+                                                        cx.emit(RecentRequestsEvent::AddTarget(add_suffix.clone()));
+                                                    }
+                                                })),
+                                        ),
                                     ),
                             )
                     })),

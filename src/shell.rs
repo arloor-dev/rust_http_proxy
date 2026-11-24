@@ -27,7 +27,8 @@ actions!(
         HideToTray,
         MinimizeWindow,
         ToggleFullscreen,
-        OpenSettings,
+        OpenConnections,
+        OpenPreferences,
         ShowMainWindow,
         RefreshView,
         FocusSearch,
@@ -47,7 +48,7 @@ fn default_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-w", HideToTray, None),
         KeyBinding::new("cmd-m", MinimizeWindow, None),
         KeyBinding::new("ctrl-cmd-f", ToggleFullscreen, None),
-        KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("cmd-,", OpenConnections, None),
         KeyBinding::new("cmd-r", RefreshView, None),
         KeyBinding::new("f5", RefreshView, None),
         KeyBinding::new("cmd-f", FocusSearch, None),
@@ -65,7 +66,7 @@ fn default_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-q", QuitApp, None),
         KeyBinding::new("ctrl-w", HideToTray, None),
         KeyBinding::new("f11", ToggleFullscreen, None),
-        KeyBinding::new("ctrl-,", OpenSettings, None),
+        KeyBinding::new("ctrl-,", OpenConnections, None),
         KeyBinding::new("ctrl-r", RefreshView, None),
         KeyBinding::new("f5", RefreshView, None),
         KeyBinding::new("ctrl-f", FocusSearch, None),
@@ -145,8 +146,11 @@ pub fn install_native_menus(cx: &mut App) {
             }
         });
     });
-    cx.on_action(|_: &OpenSettings, cx| {
-        cx.defer(show_and_open_settings);
+    cx.on_action(|_: &OpenConnections, cx| {
+        cx.defer(show_and_open_connections);
+    });
+    cx.on_action(|_: &OpenPreferences, cx| {
+        cx.defer(show_and_open_preferences);
     });
     cx.on_action(|_: &ShowMainWindow, cx| {
         cx.defer(show_main_window);
@@ -186,7 +190,8 @@ pub fn install_native_menus(cx: &mut App) {
     cx.set_menus(vec![
         Menu::new("MITM Desktop").items([
             MenuItem::action("打开主窗口", ShowMainWindow),
-            MenuItem::action("连接与本地代理设置…", OpenSettings),
+            MenuItem::action("连接…", OpenConnections),
+            MenuItem::action("偏好设置…", OpenPreferences),
             MenuItem::separator(),
             #[cfg(target_os = "macos")]
             MenuItem::action("隐藏 MITM Desktop", HideApp),
@@ -472,7 +477,9 @@ pub fn hide_to_tray(window: &mut Window, cx: &mut App) -> bool {
     }
 }
 
-pub fn show_and_open_settings(cx: &mut App) {
+fn show_and_update_app(
+    cx: &mut App, f: impl FnOnce(&mut MitmDesktopApp, &mut Window, &mut gpui::Context<MitmDesktopApp>),
+) {
     show_main_window(cx);
     if let Some((win, app)) = cx.try_global::<AppShellGlobal>().and_then(|s| {
         let win = s.main_window?;
@@ -480,11 +487,17 @@ pub fn show_and_open_settings(cx: &mut App) {
         Some((win, app))
     }) {
         let _ = win.update(cx, |_, window, cx| {
-            app.update(cx, |this, cx| {
-                this.open_settings_from_shell(true, window, cx);
-            });
+            app.update(cx, |this, cx| f(this, window, cx));
         });
     }
+}
+
+pub fn show_and_open_connections(cx: &mut App) {
+    show_and_update_app(cx, |this, window, cx| this.open_connection_from_shell(window, cx));
+}
+
+pub fn show_and_open_preferences(cx: &mut App) {
+    show_and_update_app(cx, |this, window, cx| this.open_preferences_from_shell(window, cx));
 }
 
 pub fn toggle_system_proxy(preferred_origin: Option<&str>) -> anyhow::Result<bool> {
@@ -525,8 +538,11 @@ pub fn handle_tray_action(action: TrayAction, cx: &mut App) {
         TrayAction::ShowWindow => {
             show_main_window(cx);
         }
-        TrayAction::OpenSettings => {
-            show_and_open_settings(cx);
+        TrayAction::OpenConnections => {
+            show_and_open_connections(cx);
+        }
+        TrayAction::OpenPreferences => {
+            show_and_open_preferences(cx);
         }
         TrayAction::ToggleCapture => {
             // If window is alive, toggle through UI entity; otherwise directly patch embedded handle.

@@ -1,17 +1,25 @@
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use clap::Parser as _;
 use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, KeyUsagePurpose};
 use rust_http_proxy::config::Param;
 use rust_http_proxy::mitm_embedded::EmbeddedMitmHandle;
+use tokio::sync::watch;
 
 use crate::profiles::{ActiveConnection, LocalProxyConfig};
 
+const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
 struct EmbeddedProxySlot {
+    generation: u64,
     handle: EmbeddedMitmHandle,
+    config: LocalProxyConfig,
+    stopped: watch::Receiver<bool>,
     host: String,
     port: u16,
     origin: String,
@@ -20,6 +28,7 @@ struct EmbeddedProxySlot {
 }
 
 static EMBEDDED_PROXY: OnceLock<Mutex<Option<EmbeddedProxySlot>>> = OnceLock::new();
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 fn slot() -> &'static Mutex<Option<EmbeddedProxySlot>> {
     EMBEDDED_PROXY.get_or_init(|| Mutex::new(None))
@@ -79,6 +88,14 @@ pub fn active_host_port() -> Option<(String, u16)> {
         .lock()
         .ok()
         .and_then(|guard| guard.as_ref().map(|a| (a.host.clone(), a.port)))
+}
+
+/// The config the running instance was started with, used to tell whether edits need a restart.
+pub fn running_config() -> Option<LocalProxyConfig> {
+    slot()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|a| a.config.clone()))
 }
 
 /// Generate a self-signed root CA certificate + private key PEM for local MITM decryption.
@@ -190,16 +207,25 @@ pub fn start_local_proxy(cfg: &LocalProxyConfig) -> Result<ActiveConnection> {
     };
     let name = format!("内置代理 :{}", cfg.port);
 
+    let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+    let (stopped_tx, stopped_rx) = watch::channel(false);
     rt.spawn(async move {
         let _ = service_future.await;
-        if let Ok(mut guard) = slot().lock() {
+        // A restart may already have installed a newer instance; only clear our own slot.
+        if let Ok(mut guard) = slot().lock()
+            && guard.as_ref().is_some_and(|active| active.generation == generation)
+        {
             *guard = None;
         }
+        let _ = stopped_tx.send(true);
     });
 
     if let Ok(mut guard) = slot().lock() {
         *guard = Some(EmbeddedProxySlot {
+            generation,
             handle: handle.clone(),
+            config: cfg.clone(),
+            stopped: stopped_rx,
             host: connect_host.to_owned(),
             port: cfg.port,
             origin: origin.clone(),
@@ -220,9 +246,85 @@ pub fn start_local_proxy(cfg: &LocalProxyConfig) -> Result<ActiveConnection> {
 
 pub fn stop_local_proxy() {
     let _ = crate::system_proxy::disable();
-    if let Ok(mut guard) = slot().lock()
-        && let Some(active) = guard.take()
-    {
-        active.handle.shutdown();
+    let _ = take_and_shutdown();
+}
+
+fn take_and_shutdown() -> Option<watch::Receiver<bool>> {
+    let active = slot().lock().ok()?.take()?;
+    active.handle.shutdown();
+    Some(active.stopped)
+}
+
+/// Restart the embedded proxy with `cfg`, waiting for the old listener to release its port first.
+/// A system proxy takeover is carried over to the new listen address instead of being restored.
+pub async fn restart_local_proxy(cfg: LocalProxyConfig) -> Result<ActiveConnection> {
+    let keep_system_proxy = active_host_port()
+        .zip(crate::system_proxy::active_target())
+        .is_some_and(|((host, port), target)| target == format!("{host}:{port}"));
+    if let Some(mut stopped) = take_and_shutdown() {
+        tokio::time::timeout(STOP_WAIT_TIMEOUT, stopped.wait_for(|done| *done))
+            .await
+            .map_err(|_| anyhow!("等待旧的内置代理退出超时，请稍后重试"))?
+            .map_err(|_| anyhow!("等待旧的内置代理退出失败"))?;
+    }
+    let conn = start_local_proxy(&cfg)?;
+    if keep_system_proxy && let Some((host, port)) = active_host_port() {
+        crate::system_proxy::enable(&host, port).context("内置代理已重启，但重新接管系统代理失败")?;
+    }
+    Ok(conn)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Instant;
+
+    use super::*;
+
+    fn wait_until_listening(port: u16) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    #[test]
+    fn restart_on_same_port_keeps_new_instance_registered() {
+        let dir = std::env::temp_dir().join(format!("mitm-desktop-restart-{}", std::process::id()));
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let cfg = LocalProxyConfig {
+            host: "127.0.0.1".to_owned(),
+            port,
+            username: String::new(),
+            password: String::new(),
+            ca_cert_path: String::new(),
+            ca_key_path: String::new(),
+            db_file: dir.join("mitm.sqlite3").display().to_string(),
+            domain_suffixes: String::new(),
+            force_dump: false,
+        };
+
+        start_local_proxy(&cfg).unwrap();
+        assert!(wait_until_listening(port), "first instance never started listening");
+
+        let next = LocalProxyConfig {
+            force_dump: true,
+            ..cfg.clone()
+        };
+        crate::runtime::runtime()
+            .block_on(restart_local_proxy(next.clone()))
+            .unwrap();
+
+        // The old instance has fully exited by now; it must not have cleared the new slot.
+        assert_eq!(running_config(), Some(next));
+        assert!(wait_until_listening(port), "restarted instance never started listening");
+
+        stop_local_proxy();
+        assert!(!status().running);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

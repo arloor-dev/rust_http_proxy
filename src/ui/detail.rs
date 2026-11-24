@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use gpui::{
     AppContext as _, Context, Entity, EventEmitter, ImageSource, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, RenderImage, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Window, div, img, prelude::FluentBuilder as _, px,
+    ParentElement as _, Pixels, Render, RenderImage, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window, div, img, point, prelude::FluentBuilder as _, px,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::Disableable as _;
@@ -22,7 +22,11 @@ use crate::model::{HeaderOp, RecordDetail, RecordSummary, StubMode};
 use crate::sse::{
     LARGE_SSE_BYTES, SSE_PREVIEW_LINES, is_event_stream, limit_pretty_lines, parse_sse_frames, summarize_sse_data,
 };
+use crate::ui::scaled::{mono_text_size, rpx};
 use crate::ui::{badge_pill, capture_state_badge, method_badge, render_image_from_base64, status_badge};
+
+/// How close to the end the detail pane must be to count as "scrolled to the bottom".
+const BOTTOM_STICK_SLACK: Pixels = px(8.);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DetailTab {
@@ -60,6 +64,9 @@ pub struct DetailView {
     // SSE frame expand/show-all state per frame index.
     sse_expanded: HashMap<usize, bool>,
     sse_show_all: HashSet<usize>,
+    scroll_handle: ScrollHandle,
+    /// Keep the pane at the bottom across record/tab switches while the user left it there.
+    stick_to_bottom: bool,
     _sub: Subscription,
 }
 
@@ -96,11 +103,24 @@ impl DetailView {
             cached_image: None,
             sse_expanded: HashMap::new(),
             sse_show_all: HashSet::new(),
+            scroll_handle: ScrollHandle::new(),
+            stick_to_bottom: false,
             _sub,
         }
     }
 
+    /// Record whether the pane was last left at the bottom. The handle keeps the last painted
+    /// frame's geometry, which is still the previous record while the loading view is shown.
+    /// Content too short to scroll says nothing about intent, so it keeps the previous choice.
+    fn remember_bottom_stick(&mut self) {
+        let max = self.scroll_handle.max_offset().y;
+        if max > px(0.) {
+            self.stick_to_bottom = -self.scroll_handle.offset().y >= max - BOTTOM_STICK_SLACK;
+        }
+    }
+
     pub fn set_loading(&mut self, summary: Option<RecordSummary>, cx: &mut Context<Self>) {
+        self.remember_bottom_stick();
         self.loading_summary = summary;
         cx.notify();
     }
@@ -111,6 +131,13 @@ impl DetailView {
         if changed_id {
             self.sse_expanded.clear();
             self.sse_show_all.clear();
+        }
+        self.remember_bottom_stick();
+        if self.stick_to_bottom {
+            // Also follows a still-streaming record whose body grows while it is open.
+            self.scroll_handle.scroll_to_bottom();
+        } else if changed_id {
+            self.scroll_handle.set_offset(point(px(0.), px(0.)));
         }
         self.loading_summary = None;
         self.detail = detail;
@@ -173,6 +200,10 @@ impl DetailView {
     fn set_tab(&mut self, tab: DetailTab, window: &mut Window, cx: &mut Context<Self>) {
         if self.tab == tab {
             return;
+        }
+        self.remember_bottom_stick();
+        if self.stick_to_bottom {
+            self.scroll_handle.scroll_to_bottom();
         }
         self.tab = tab;
         self.sync_body_view(window, cx);
@@ -395,430 +426,502 @@ impl Render for DetailView {
                     ),
             )
             .child(
-                // Scrollable body of detail pane
+                // Scrollable body of detail pane. The scroll handle is owned by the view so the
+                // position survives the loading placeholder shown while switching records.
                 div()
-                    .id("detail-scroll")
+                    .relative()
                     .flex_1()
-                    .overflow_y_scrollbar()
-                    .p(px(12.))
+                    .min_h_0()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .gap(px(10.))
                     .child(
-                        // URL & Meta
                         div()
-                            .p(px(8.))
-                            .rounded(px(6.))
-                            .bg(secondary.opacity(0.45))
+                            .id("detail-scroll")
+                            .size_full()
                             .flex()
                             .flex_col()
-                            .gap(px(4.))
-                            .child(div().text_xs().font_weight(gpui::FontWeight::MEDIUM).child(url))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll_handle)
                             .child(
                                 div()
+                                    .flex_none()
+                                    .min_h_full()
+                                    .p(px(12.))
                                     .flex()
-                                    .flex_wrap()
+                                    .flex_col()
                                     .gap(px(10.))
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(format_client_addr(&detail.summary.client_ip, detail.summary.client_port))
-                                    .when(!detail.summary.proxy_username.is_empty(), |d| {
-                                        d.child(detail.summary.proxy_username.clone())
-                                    })
-                                    .child(format_duration(detail.summary.duration_ms))
-                                    .child(match &detail.response_version {
-                                        Some(rv) => format!("{} → {rv}", detail.request_version),
-                                        None => detail.request_version.clone(),
-                                    }),
-                            ),
-                    )
-                    .child(
-                        // Action bar
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(6.))
-                            .child(
-                                Button::new("det-create-stub")
-                                    .xsmall()
-                                    .primary()
-                                    .label("✦ 创建 Stub")
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(DetailEvent::CreateStub(stub_detail.clone()));
-                                    })),
-                            )
-                            .child(
-                                Button::new("det-replay")
-                                    .xsmall()
-                                    .outline()
-                                    .label("▶ 重放")
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(DetailEvent::Replay(replay_detail.clone()));
-                                    })),
-                            )
-                            .child(Button::new("det-copy-url").xsmall().ghost().label("复制 URL").on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.copy_text(&url_copy, "URL", cx);
-                                }),
-                            ))
-                            .child(
-                                Button::new("det-copy-curl")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("复制 cURL")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.copy_text(&to_curl(&curl_detail), "cURL", cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("det-copy-resp")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("复制响应")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.copy_text(&to_http_response(&resp_detail), "响应", cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("det-export")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("导出文本")
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(DetailEvent::ExportText(export_detail.clone()));
-                                    })),
-                            ),
-                    )
-                    .when_some(detail.stub.as_ref(), |el, stub| {
-                        let source_label = if stub.source == "file" {
-                            if stub.rule_ids.len() > 1 {
-                                "配置文件 + UI 规则"
-                            } else {
-                                "配置文件"
-                            }
-                        } else {
-                            "UI 规则"
-                        };
-                        let rule_count_suffix = if stub.rule_ids.len() > 1 {
-                            format!(" · {} 条规则累积", stub.rule_ids.len())
-                        } else {
-                            String::new()
-                        };
-                        let mode_desc = if is_req {
-                            let prefix = match stub.mode {
-                                StubMode::Upstream => "请求转发至替代上游；",
-                                StubMode::Response => "直接返回配置响应，未发送到上游；",
-                                StubMode::Headers | StubMode::ModHeader => "",
-                            };
-                            let tail = if edits.is_empty() {
-                                "请求内容来自客户端。"
-                            } else {
-                                "下方标记的请求头由规则修改。"
-                            };
-                            format!("{prefix}{tail}")
-                        } else {
-                            let base = match stub.mode {
-                                StubMode::Response => "Body 与状态码来自 Stub 覆写。",
-                                StubMode::Upstream => "Body 与状态码来自 Stub 上游。",
-                                StubMode::Headers | StubMode::ModHeader => "Body 与状态码来自原始服务。",
-                            };
-                            if edits.is_empty() {
-                                base.to_owned()
-                            } else {
-                                format!("{base} 标记的响应头由规则修改。")
-                            }
-                        };
-                        el.child(
-                            div()
-                                .p(px(8.))
-                                .rounded(px(6.))
-                                .bg(primary.opacity(0.10))
-                                .border_1()
-                                .border_color(primary.opacity(0.35))
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .child(format!("mitm-stub · {source_label}{rule_count_suffix}")),
-                                )
-                                .child(div().text_xs().text_color(muted).child(mode_desc))
-                                .when_some(stub.upstream.as_ref(), |d, up| d.child(div().text_xs().child(up.clone())))
-                                .when(!edits.is_empty(), |d| {
-                                    d.child(div().flex().flex_wrap().gap(px(4.)).children(edits.iter().map(|e| {
-                                        let txt = if e.note.is_empty() {
-                                            format!("{} {}", e.op.label(), e.name)
-                                        } else {
-                                            format!("{} {} · {}", e.op.label(), e.name, e.note)
-                                        };
-                                        badge_pill(txt, secondary, fg)
-                                    })))
-                                }),
-                        )
-                    })
-                    .child(
-                        // Headers section head
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.))
-                            .child(
-                                Button::new("det-hdr-toggle")
-                                    .xsmall()
-                                    .ghost()
-                                    .label(format!(
-                                        "{} Headers ({})",
-                                        if self.headers_collapsed { "▸" } else { "▾" },
-                                        if header_query.is_empty() {
-                                            headers.len().to_string()
-                                        } else {
-                                            format!("{}/{}", visible_headers.len(), headers.len())
-                                        }
-                                    ))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.headers_collapsed = !this.headers_collapsed;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .when(
-                                        !self.headers_collapsed && (headers.len() >= 6 || !header_query.is_empty()),
-                                        |d| {
-                                            d.child(
+                                    .child(
+                                        // URL & Meta
+                                        div()
+                                            .p(px(8.))
+                                            .rounded(px(6.))
+                                            .bg(secondary.opacity(0.45))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.))
+                                            .child(div().text_xs().font_weight(gpui::FontWeight::MEDIUM).child(url))
+                                            .child(
                                                 div()
-                                                    .w(px(150.))
-                                                    .child(Input::new(&self.header_filter).xsmall().cleanable(true)),
-                                            )
-                                        },
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .gap(px(10.))
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(format_client_addr(
+                                                        &detail.summary.client_ip,
+                                                        detail.summary.client_port,
+                                                    ))
+                                                    .when(!detail.summary.proxy_username.is_empty(), |d| {
+                                                        d.child(detail.summary.proxy_username.clone())
+                                                    })
+                                                    .child(format_duration(detail.summary.duration_ms))
+                                                    .child(match &detail.response_version {
+                                                        Some(rv) => format!("{} → {rv}", detail.request_version),
+                                                        None => detail.request_version.clone(),
+                                                    }),
+                                            ),
                                     )
                                     .child(
-                                        Button::new("det-copy-hdrs")
-                                            .xsmall()
-                                            .ghost()
-                                            .disabled(headers.is_empty())
-                                            .label("复制")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.copy_text(&all_headers_copy, "Headers", cx);
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .when(!self.headers_collapsed, |el| {
-                        el.child(
-                            div()
-                                .rounded(px(6.))
-                                .border_1()
-                                .border_color(border)
-                                .flex()
-                                .flex_col()
-                                .when(headers.is_empty(), |d| {
-                                    d.child(div().p(px(8.)).text_xs().text_color(muted).child("(none)"))
-                                })
-                                .when(!headers.is_empty() && visible_headers.is_empty(), |d| {
-                                    d.child(div().p(px(8.)).text_xs().text_color(muted).child("没有匹配的 Header"))
-                                })
-                                .children(visible_headers.into_iter().map(|(index, (name, value))| {
-                                    let matching_edits: Vec<_> =
-                                        edits.iter().filter(|e| e.name.eq_ignore_ascii_case(name)).collect();
-                                    let add_count = matching_edits.iter().filter(|e| e.op == HeaderOp::Add).count();
-                                    let remaining_same = headers[index..]
-                                        .iter()
-                                        .filter(|(other, _)| other.eq_ignore_ascii_case(name))
-                                        .count();
-                                    let from_stub = (!is_req
-                                        && detail
-                                            .stub
-                                            .as_ref()
-                                            .map(|s| s.mode == StubMode::Response)
-                                            .unwrap_or(false))
-                                        || matching_edits.iter().any(|e| e.op == HeaderOp::Set)
-                                        || (matching_edits.iter().any(|e| e.op == HeaderOp::Remove) && add_count > 0)
-                                        || (add_count > 0 && remaining_same <= add_count);
-                                    let sensitive = is_sensitive_header(name);
-                                    let kv_copy = format!("{name}\n{value}");
-                                    let name_label = name.clone();
-
-                                    div()
-                                        .px(px(8.))
-                                        .py(px(5.))
-                                        .border_b_1()
-                                        .border_color(border.opacity(0.6))
-                                        .when(sensitive, |d| d.bg(warning.opacity(0.08)))
-                                        .flex()
-                                        .items_start()
-                                        .gap(px(8.))
-                                        .child(
+                                        // Action bar
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(6.))
+                                            .child(
+                                                Button::new("det-create-stub")
+                                                    .xsmall()
+                                                    .primary()
+                                                    .label("✦ 创建 Stub")
+                                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                                        cx.emit(DetailEvent::CreateStub(stub_detail.clone()));
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("det-replay").xsmall().outline().label("▶ 重放").on_click(
+                                                    cx.listener(move |_, _, _, cx| {
+                                                        cx.emit(DetailEvent::Replay(replay_detail.clone()));
+                                                    }),
+                                                ),
+                                            )
+                                            .child(
+                                                Button::new("det-copy-url")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("复制 URL")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.copy_text(&url_copy, "URL", cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("det-copy-curl")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("复制 cURL")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.copy_text(&to_curl(&curl_detail), "cURL", cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("det-copy-resp")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("复制响应")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.copy_text(&to_http_response(&resp_detail), "响应", cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("det-export").xsmall().ghost().label("导出文本").on_click(
+                                                    cx.listener(move |_, _, _, cx| {
+                                                        cx.emit(DetailEvent::ExportText(export_detail.clone()));
+                                                    }),
+                                                ),
+                                            ),
+                                    )
+                                    .when_some(detail.stub.as_ref(), |el, stub| {
+                                        let source_label = if stub.source == "file" {
+                                            if stub.rule_ids.len() > 1 {
+                                                "配置文件 + UI 规则"
+                                            } else {
+                                                "配置文件"
+                                            }
+                                        } else {
+                                            "UI 规则"
+                                        };
+                                        let rule_count_suffix = if stub.rule_ids.len() > 1 {
+                                            format!(" · {} 条规则累积", stub.rule_ids.len())
+                                        } else {
+                                            String::new()
+                                        };
+                                        let mode_desc = if is_req {
+                                            let prefix = match stub.mode {
+                                                StubMode::Upstream => "请求转发至替代上游；",
+                                                StubMode::Response => "直接返回配置响应，未发送到上游；",
+                                                StubMode::Headers | StubMode::ModHeader => "",
+                                            };
+                                            let tail = if edits.is_empty() {
+                                                "请求内容来自客户端。"
+                                            } else {
+                                                "下方标记的请求头由规则修改。"
+                                            };
+                                            format!("{prefix}{tail}")
+                                        } else {
+                                            let base = match stub.mode {
+                                                StubMode::Response => "Body 与状态码来自 Stub 覆写。",
+                                                StubMode::Upstream => "Body 与状态码来自 Stub 上游。",
+                                                StubMode::Headers | StubMode::ModHeader => {
+                                                    "Body 与状态码来自原始服务。"
+                                                }
+                                            };
+                                            if edits.is_empty() {
+                                                base.to_owned()
+                                            } else {
+                                                format!("{base} 标记的响应头由规则修改。")
+                                            }
+                                        };
+                                        el.child(
                                             div()
-                                                .w(px(145.))
+                                                .p(px(8.))
+                                                .rounded(px(6.))
+                                                .bg(primary.opacity(0.10))
+                                                .border_1()
+                                                .border_color(primary.opacity(0.35))
                                                 .flex()
-                                                .flex_wrap()
-                                                .items_center()
+                                                .flex_col()
                                                 .gap(px(4.))
                                                 .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .child(name.clone()),
+                                                    div().text_xs().font_weight(gpui::FontWeight::SEMIBOLD).child(
+                                                        format!("mitm-stub · {source_label}{rule_count_suffix}"),
+                                                    ),
                                                 )
-                                                .when(from_stub, |d| {
-                                                    d.child(badge_pill("stub", primary.opacity(0.18), primary))
+                                                .child(div().text_xs().text_color(muted).child(mode_desc))
+                                                .when_some(stub.upstream.as_ref(), |d, up| {
+                                                    d.child(div().text_xs().child(up.clone()))
+                                                })
+                                                .when(!edits.is_empty(), |d| {
+                                                    d.child(div().flex().flex_wrap().gap(px(4.)).children(
+                                                        edits.iter().map(|e| {
+                                                            let txt = if e.note.is_empty() {
+                                                                format!("{} {}", e.op.label(), e.name)
+                                                            } else {
+                                                                format!("{} {} · {}", e.op.label(), e.name, e.note)
+                                                            };
+                                                            badge_pill(txt, secondary, fg)
+                                                        }),
+                                                    ))
                                                 }),
                                         )
-                                        .child(div().flex_1().text_xs().text_color(muted).child(value.clone()))
-                                        .child(
-                                            Button::new(SharedString::from(format!("hdr-cp-{index}")))
-                                                .xsmall()
-                                                .ghost()
-                                                .label("复制")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.copy_text(&kv_copy, &name_label, cx);
-                                                })),
-                                        )
-                                })),
-                        )
-                    })
-                    .child(
-                        // Body section header
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(div().text_xs().font_weight(gpui::FontWeight::SEMIBOLD).child("Body"))
-                                    .child(div().text_xs().text_color(muted).child(format!(
-                                        "{}{}{}",
-                                        format_bytes(body_bytes.max(0) as u64),
-                                        if truncated { " · 已截断" } else { "" },
-                                        image_media.map(|m| format!(" · {m}")).unwrap_or_default()
-                                    ))),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .when(!has_image && !(event_stream && self.pretty), |d| {
-                                        d.child(
-                                            Button::new("det-wrap")
-                                                .xsmall()
-                                                .when(self.wrap_body, |b| b.primary())
-                                                .when(!self.wrap_body, |b| b.outline())
-                                                .label("换行")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.wrap_body = !this.wrap_body;
-                                                    this.sync_body_view(window, cx);
-                                                    cx.notify();
+                                    })
+                                    .child(
+                                        // Headers section head
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.))
+                                            .child(
+                                                Button::new("det-hdr-toggle")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label(format!(
+                                                        "{} Headers ({})",
+                                                        if self.headers_collapsed { "▸" } else { "▾" },
+                                                        if header_query.is_empty() {
+                                                            headers.len().to_string()
+                                                        } else {
+                                                            format!("{}/{}", visible_headers.len(), headers.len())
+                                                        }
+                                                    ))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.headers_collapsed = !this.headers_collapsed;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .when(
+                                                        !self.headers_collapsed
+                                                            && (headers.len() >= 6 || !header_query.is_empty()),
+                                                        |d| {
+                                                            d.child(
+                                                                div().w(rpx(150.)).child(
+                                                                    Input::new(&self.header_filter)
+                                                                        .xsmall()
+                                                                        .cleanable(true),
+                                                                ),
+                                                            )
+                                                        },
+                                                    )
+                                                    .child(
+                                                        Button::new("det-copy-hdrs")
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .disabled(headers.is_empty())
+                                                            .label("复制")
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.copy_text(&all_headers_copy, "Headers", cx);
+                                                            })),
+                                                    ),
+                                            ),
+                                    )
+                                    .when(!self.headers_collapsed, |el| {
+                                        el.child(
+                                            div()
+                                                .rounded(px(6.))
+                                                .border_1()
+                                                .border_color(border)
+                                                .flex()
+                                                .flex_col()
+                                                .when(headers.is_empty(), |d| {
+                                                    d.child(div().p(px(8.)).text_xs().text_color(muted).child("(none)"))
+                                                })
+                                                .when(!headers.is_empty() && visible_headers.is_empty(), |d| {
+                                                    d.child(
+                                                        div()
+                                                            .p(px(8.))
+                                                            .text_xs()
+                                                            .text_color(muted)
+                                                            .child("没有匹配的 Header"),
+                                                    )
+                                                })
+                                                .children(visible_headers.into_iter().map(|(index, (name, value))| {
+                                                    let matching_edits: Vec<_> = edits
+                                                        .iter()
+                                                        .filter(|e| e.name.eq_ignore_ascii_case(name))
+                                                        .collect();
+                                                    let add_count =
+                                                        matching_edits.iter().filter(|e| e.op == HeaderOp::Add).count();
+                                                    let remaining_same = headers[index..]
+                                                        .iter()
+                                                        .filter(|(other, _)| other.eq_ignore_ascii_case(name))
+                                                        .count();
+                                                    let from_stub = (!is_req
+                                                        && detail
+                                                            .stub
+                                                            .as_ref()
+                                                            .map(|s| s.mode == StubMode::Response)
+                                                            .unwrap_or(false))
+                                                        || matching_edits.iter().any(|e| e.op == HeaderOp::Set)
+                                                        || (matching_edits.iter().any(|e| e.op == HeaderOp::Remove)
+                                                            && add_count > 0)
+                                                        || (add_count > 0 && remaining_same <= add_count);
+                                                    let sensitive = is_sensitive_header(name);
+                                                    let kv_copy = format!("{name}\n{value}");
+                                                    let name_label = name.clone();
+
+                                                    div()
+                                                        .px(px(8.))
+                                                        .py(px(5.))
+                                                        .border_b_1()
+                                                        .border_color(border.opacity(0.6))
+                                                        .when(sensitive, |d| d.bg(warning.opacity(0.08)))
+                                                        .flex()
+                                                        .items_start()
+                                                        .gap(px(8.))
+                                                        .child(
+                                                            div()
+                                                                .w(rpx(145.))
+                                                                .flex_shrink_0()
+                                                                .flex()
+                                                                .flex_wrap()
+                                                                .items_center()
+                                                                .gap(px(4.))
+                                                                .child(
+                                                                    div()
+                                                                        .max_w_full()
+                                                                        .text_xs()
+                                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                        .child(name.clone()),
+                                                                )
+                                                                .when(from_stub, |d| {
+                                                                    d.child(badge_pill(
+                                                                        "stub",
+                                                                        primary.opacity(0.18),
+                                                                        primary,
+                                                                    ))
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .text_xs()
+                                                                .text_color(muted)
+                                                                .child(value.clone()),
+                                                        )
+                                                        .child(
+                                                            Button::new(SharedString::from(format!("hdr-cp-{index}")))
+                                                                .flex_shrink_0()
+                                                                .xsmall()
+                                                                .ghost()
+                                                                .label("复制")
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.copy_text(&kv_copy, &name_label, cx);
+                                                                })),
+                                                        )
                                                 })),
                                         )
                                     })
-                                    .when(!has_image, |d| {
-                                        d.child(
-                                            Button::new("det-pretty")
-                                                .xsmall()
-                                                .when(self.pretty, |b| b.primary())
-                                                .when(!self.pretty, |b| b.outline())
-                                                .label(if event_stream { "事件视图" } else { "格式化" })
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.pretty = !this.pretty;
-                                                    this.sync_body_view(window, cx);
-                                                    cx.notify();
-                                                })),
+                                    .child(
+                                        // Body section header
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .child("Body"),
+                                                    )
+                                                    .child(div().text_xs().text_color(muted).child(format!(
+                                                        "{}{}{}",
+                                                        format_bytes(body_bytes.max(0) as u64),
+                                                        if truncated { " · 已截断" } else { "" },
+                                                        image_media.map(|m| format!(" · {m}")).unwrap_or_default()
+                                                    ))),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .when(!has_image && !(event_stream && self.pretty), |d| {
+                                                        d.child(
+                                                            Button::new("det-wrap")
+                                                                .xsmall()
+                                                                .when(self.wrap_body, |b| b.primary())
+                                                                .when(!self.wrap_body, |b| b.outline())
+                                                                .label("换行")
+                                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                                    this.wrap_body = !this.wrap_body;
+                                                                    this.sync_body_view(window, cx);
+                                                                    cx.notify();
+                                                                })),
+                                                        )
+                                                    })
+                                                    .when(!has_image, |d| {
+                                                        d.child(
+                                                            Button::new("det-pretty")
+                                                                .xsmall()
+                                                                .when(self.pretty, |b| b.primary())
+                                                                .when(!self.pretty, |b| b.outline())
+                                                                .label(if event_stream {
+                                                                    "事件视图"
+                                                                } else {
+                                                                    "格式化"
+                                                                })
+                                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                                    this.pretty = !this.pretty;
+                                                                    this.sync_body_view(window, cx);
+                                                                    cx.notify();
+                                                                })),
+                                                        )
+                                                    })
+                                                    .child(if has_image {
+                                                        Button::new("det-copy-img")
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .label("复制图片")
+                                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                                match copy_base64_image_to_clipboard(&raw_image_copy) {
+                                                                    Ok(()) => cx.emit(DetailEvent::Toast(
+                                                                        "图片已复制到剪贴板".to_owned(),
+                                                                    )),
+                                                                    Err(err) => {
+                                                                        cx.emit(DetailEvent::Error(err.to_string()))
+                                                                    }
+                                                                }
+                                                            }))
+                                                    } else {
+                                                        Button::new("det-copy-body")
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .disabled(raw_body.is_empty())
+                                                            .label("复制")
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.copy_text(&body_copy_text, "Body", cx);
+                                                            }))
+                                                    }),
+                                            ),
+                                    )
+                                    .when_some(note, |el, n| {
+                                        el.child(
+                                            div()
+                                                .p(px(8.))
+                                                .rounded(px(6.))
+                                                .bg(secondary)
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(n.to_owned()),
                                         )
                                     })
-                                    .child(if has_image {
-                                        Button::new("det-copy-img").xsmall().ghost().label("复制图片").on_click(
-                                            cx.listener(move |_, _, _, cx| {
-                                                match copy_base64_image_to_clipboard(&raw_image_copy) {
-                                                    Ok(()) => {
-                                                        cx.emit(DetailEvent::Toast("图片已复制到剪贴板".to_owned()))
-                                                    }
-                                                    Err(err) => cx.emit(DetailEvent::Error(err.to_string())),
-                                                }
-                                            }),
-                                        )
-                                    } else {
-                                        Button::new("det-copy-body")
-                                            .xsmall()
-                                            .ghost()
-                                            .disabled(raw_body.is_empty())
-                                            .label("复制")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.copy_text(&body_copy_text, "Body", cx);
+                                    .child(if let Some((render_img, w, h)) = self.cached_image.clone() {
+                                        let zoom_img = render_img.clone();
+                                        div()
+                                            .id("det-img-preview")
+                                            .p(px(8.))
+                                            .rounded(px(6.))
+                                            .border_1()
+                                            .border_color(border)
+                                            .bg(secondary.opacity(0.35))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                cx.emit(DetailEvent::ZoomImage {
+                                                    image: zoom_img.clone(),
+                                                    width: w,
+                                                    height: h,
+                                                });
                                             }))
+                                            .child(img(ImageSource::Render(render_img)).max_w_full().max_h(px(360.)))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(format!("{w} × {h} · 点击查看大图")),
+                                            )
+                                            .into_any_element()
+                                    } else if event_stream && self.pretty {
+                                        self.render_sse_cards(raw_body, cx).into_any_element()
+                                    } else {
+                                        div()
+                                            .h(rpx(360.))
+                                            .child(
+                                                Editor::new(&self.body_editor)
+                                                    .h(rpx(360.))
+                                                    .text_size(mono_text_size(cx))
+                                                    .readonly(true),
+                                            )
+                                            .into_any_element()
+                                    })
+                                    .when_some(detail.error.clone(), |el, err| {
+                                        el.child(
+                                            div()
+                                                .p(px(8.))
+                                                .rounded(px(6.))
+                                                .bg(danger.opacity(0.15))
+                                                .text_xs()
+                                                .text_color(danger)
+                                                .child(err),
+                                        )
                                     }),
                             ),
                     )
-                    .when_some(note, |el, n| {
-                        el.child(
-                            div()
-                                .p(px(8.))
-                                .rounded(px(6.))
-                                .bg(secondary)
-                                .text_xs()
-                                .text_color(muted)
-                                .child(n.to_owned()),
-                        )
-                    })
-                    .child(if let Some((render_img, w, h)) = self.cached_image.clone() {
-                        let zoom_img = render_img.clone();
-                        div()
-                            .id("det-img-preview")
-                            .p(px(8.))
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(border)
-                            .bg(secondary.opacity(0.35))
-                            .cursor_pointer()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(6.))
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.emit(DetailEvent::ZoomImage {
-                                    image: zoom_img.clone(),
-                                    width: w,
-                                    height: h,
-                                });
-                            }))
-                            .child(img(ImageSource::Render(render_img)).max_w_full().max_h(px(360.)))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(format!("{w} × {h} · 点击查看大图")),
-                            )
-                            .into_any_element()
-                    } else if event_stream && self.pretty {
-                        self.render_sse_cards(raw_body, cx).into_any_element()
-                    } else {
-                        div()
-                            .h(px(360.))
-                            .child(Editor::new(&self.body_editor).h(px(360.)).readonly(true))
-                            .into_any_element()
-                    })
-                    .when_some(detail.error.clone(), |el, err| {
-                        el.child(
-                            div()
-                                .p(px(8.))
-                                .rounded(px(6.))
-                                .bg(danger.opacity(0.15))
-                                .text_xs()
-                                .text_color(danger)
-                                .child(err),
-                        )
-                    }),
+                    .vertical_scrollbar(&self.scroll_handle),
             )
             .into_any_element()
     }

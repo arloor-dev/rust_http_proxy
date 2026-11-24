@@ -1,22 +1,22 @@
 use std::path::PathBuf;
 
 use gpui::{
-    App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, Hsla, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::Sizable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::scroll::ScrollableElement as _;
-use gpui_component::switch::Switch;
 
 use crate::client::MitmClient;
-use crate::local_proxy;
+use crate::local_proxy::{self, LocalProxyStatus};
 use crate::native_os;
 use crate::profiles::{self, ActiveConnection, AppConfig, ConnectionProfile, LocalProxyConfig, normalize_origin};
-use crate::shell;
-use crate::system_proxy;
+use crate::ui::form_row;
+use crate::ui::scaled::{modal_max_size, rpx};
 
 #[derive(Clone, Debug)]
 pub enum ConnectionModalEvent {
@@ -24,26 +24,29 @@ pub enum ConnectionModalEvent {
     Connect(ActiveConnection),
     ConfigUpdated(AppConfig),
     LocalProxyChanged,
+    OpenPreferences,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ModalTab {
-    Profiles,
-    LocalProxy,
+#[derive(Clone, PartialEq, Eq)]
+enum Selection {
+    Local,
+    Profile(String),
 }
 
 pub struct ConnectionModalView {
-    tab: ModalTab,
+    focus_handle: FocusHandle,
     config: AppConfig,
-    selected_id: String,
-    // Profile editor inputs
+    selection: Selection,
+    /// Whether the main window is currently attached to the embedded proxy.
+    connected_embedded: bool,
+    // Remote connection editor
     name_input: Entity<InputState>,
     origin_input: Entity<InputState>,
     user_input: Entity<InputState>,
     pass_input: Entity<InputState>,
     accept_invalid_certs: bool,
-    password_loaded_for: Option<String>,
-    // Local proxy inputs
+    confirm_delete_profile: bool,
+    // Embedded proxy editor
     lp_host: Entity<InputState>,
     lp_port: Entity<InputState>,
     lp_user: Entity<InputState>,
@@ -53,111 +56,93 @@ pub struct ConnectionModalView {
     lp_db_file: Entity<InputState>,
     lp_suffixes: Entity<InputState>,
     lp_force_dump: bool,
+    show_advanced: bool,
     // Status / feedback
     busy: bool,
     error: Option<String>,
     notice: Option<String>,
+    _subs: Vec<Subscription>,
 }
 
 impl EventEmitter<ConnectionModalEvent> for ConnectionModalView {}
 
+impl Focusable for ConnectionModalView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+fn text_input(
+    window: &mut Window, cx: &mut Context<ConnectionModalView>, placeholder: &'static str, value: String,
+) -> Entity<InputState> {
+    cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder(placeholder)
+            .default_value(value)
+    })
+}
+
 impl ConnectionModalView {
-    pub fn new(config: AppConfig, initial_local_tab: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let selected_id = config.active_profile_id.clone();
-        let active = config
-            .profiles
-            .iter()
-            .find(|p| p.id == selected_id)
-            .cloned()
-            .unwrap_or_else(|| AppConfig::default().profiles[0].clone());
-        // Lazy-load remote password only when opening the remote Profiles tab so local-proxy-only
-        // usage never touches credential storage or macOS Keychain.
-        let (saved_pw, password_loaded_for) = if initial_local_tab {
-            (String::new(), None)
-        } else {
-            (profiles::load_password(&active.id, config.use_system_keychain), Some(active.id.clone()))
-        };
+    pub fn new(config: AppConfig, connected_embedded: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let name_input = text_input(window, cx, "例如：开发机", String::new());
+        let origin_input = text_input(window, cx, "https://127.0.0.1:444 或 http://127.0.0.1:7788", String::new());
+        let user_input = text_input(window, cx, "MITM 管理用户名", String::new());
+        let pass_input = cx.new(|cx| InputState::new(window, cx).placeholder("MITM 管理密码").masked(true));
 
-        let name_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("例如：开发机代理")
-                .default_value(active.name.clone())
-        });
-        let origin_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("https://127.0.0.1:444 或 http://127.0.0.1:7788")
-                .default_value(active.origin.clone())
-        });
-        let user_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("MITM 用户名")
-                .default_value(active.username.clone())
-        });
-        let pass_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("远程代理密码")
-                .masked(true)
-                .default_value(saved_pw)
-        });
-
-        let lp = &config.local_proxy;
-        let lp_host = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("127.0.0.1")
-                .default_value(lp.host.clone())
-        });
-        let lp_port = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("7788")
-                .default_value(lp.port.to_string())
-        });
-        let lp_user = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("留空（仅进程内直连管理，关闭 Web /mitm）")
-                .default_value(lp.username.clone())
-        });
+        let lp = config.local_proxy.clone();
+        let lp_host = text_input(window, cx, "127.0.0.1", lp.host);
+        let lp_port = text_input(window, cx, "7788", lp.port.to_string());
+        let lp_user = text_input(window, cx, "留空则关闭 Web 管理面板", lp.username);
         let lp_pass = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("留空则不开放外部 Web 管理")
+                .placeholder("留空则关闭 Web 管理面板")
                 .masked(true)
-                .default_value(lp.password.clone())
+                .default_value(lp.password)
         });
-        let lp_ca_cert = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("CA 证书 PEM 路径")
-                .default_value(lp.ca_cert_path.clone())
-        });
-        let lp_ca_key = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("CA 私钥 PEM 路径")
-                .default_value(lp.ca_key_path.clone())
-        });
-        let lp_db_file = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("SQLite 数据库路径")
-                .default_value(lp.db_file.clone())
-        });
-        let lp_suffixes = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("逗号分隔，如 example.com, api.test.local（可留空后续在面板添加）")
-                .default_value(lp.domain_suffixes.clone())
-        });
+        let lp_ca_cert = text_input(window, cx, "CA 证书 PEM 路径", lp.ca_cert_path);
+        let lp_ca_key = text_input(window, cx, "CA 私钥 PEM 路径", lp.ca_key_path);
+        let lp_db_file = text_input(window, cx, "SQLite 数据库路径", lp.db_file);
+        let lp_suffixes = text_input(window, cx, "逗号分隔，如 example.com, api.test.local", lp.domain_suffixes);
 
-        Self {
-            tab: if initial_local_tab {
-                ModalTab::LocalProxy
-            } else {
-                ModalTab::Profiles
-            },
-            accept_invalid_certs: active.accept_invalid_certs,
-            password_loaded_for,
+        // Re-render on edits so the "needs restart" hint and CA status stay current.
+        let subs = [
+            &lp_host,
+            &lp_port,
+            &lp_user,
+            &lp_pass,
+            &lp_ca_cert,
+            &lp_ca_key,
+            &lp_db_file,
+            &lp_suffixes,
+        ]
+        .into_iter()
+        .map(|input| {
+            cx.subscribe(input, |_, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            })
+        })
+        .collect();
+
+        let selection = if connected_embedded {
+            Selection::Local
+        } else {
+            Selection::Profile(config.active_profile_id.clone())
+        };
+
+        let mut this = Self {
+            focus_handle: cx.focus_handle(),
             lp_force_dump: lp.force_dump,
             config,
-            selected_id,
+            selection: Selection::Local,
+            connected_embedded,
             name_input,
             origin_input,
             user_input,
             pass_input,
+            accept_invalid_certs: true,
+            confirm_delete_profile: false,
             lp_host,
             lp_port,
             lp_user,
@@ -166,89 +151,112 @@ impl ConnectionModalView {
             lp_ca_key,
             lp_db_file,
             lp_suffixes,
+            show_advanced: false,
             busy: false,
             error: None,
             notice: None,
+            _subs: subs,
+        };
+        // Load the remote password lazily so local-only usage never touches the OS credential store.
+        if let Selection::Profile(id) = selection {
+            this.select_profile(&id, window, cx);
         }
+        this
     }
 
-    fn ensure_selected_password_loaded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.password_loaded_for.as_deref() == Some(self.selected_id.as_str()) {
+    fn clear_feedback(&mut self) {
+        self.error = None;
+        self.notice = None;
+        self.confirm_delete_profile = false;
+    }
+
+    fn select_local(&mut self, cx: &mut Context<Self>) {
+        self.selection = Selection::Local;
+        self.clear_feedback();
+        cx.notify();
+    }
+
+    fn select_profile(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(profile) = self.config.profiles.iter().find(|p| p.id == id).cloned() else {
             return;
-        }
-        let pw = profiles::load_password(&self.selected_id, self.config.use_system_keychain);
-        self.pass_input.update(cx, |s, cx| s.set_value(pw, window, cx));
-        self.password_loaded_for = Some(self.selected_id.clone());
-    }
-
-    fn load_profile_into_inputs(&mut self, profile: &ConnectionProfile, window: &mut Window, cx: &mut Context<Self>) {
-        self.selected_id = profile.id.clone();
+        };
+        let password = profiles::load_password(&profile.id, self.config.use_system_keychain);
+        self.selection = Selection::Profile(profile.id.clone());
         self.accept_invalid_certs = profile.accept_invalid_certs;
-        let pw = profiles::load_password(&profile.id, self.config.use_system_keychain);
-        self.password_loaded_for = Some(profile.id.clone());
         self.name_input
             .update(cx, |s, cx| s.set_value(profile.name.clone(), window, cx));
         self.origin_input
             .update(cx, |s, cx| s.set_value(profile.origin.clone(), window, cx));
         self.user_input
             .update(cx, |s, cx| s.set_value(profile.username.clone(), window, cx));
-        self.pass_input.update(cx, |s, cx| s.set_value(pw, window, cx));
-        self.error = None;
-        self.notice = None;
+        self.pass_input.update(cx, |s, cx| s.set_value(password, window, cx));
+        self.clear_feedback();
         cx.notify();
     }
 
+    fn selected_profile_id(&self) -> Option<&str> {
+        match &self.selection {
+            Selection::Profile(id) => Some(id),
+            Selection::Local => None,
+        }
+    }
+
     fn new_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let id = format!("profile-{}", chrono::Utc::now().timestamp_millis());
         let profile = ConnectionProfile {
-            id: id.clone(),
-            name: "新代理连接".to_owned(),
+            id: format!("profile-{}", chrono::Utc::now().timestamp_millis()),
+            name: "新远程连接".to_owned(),
             origin: "https://127.0.0.1:444".to_owned(),
             username: "admin".to_owned(),
             accept_invalid_certs: true,
             is_embedded: false,
         };
-        self.config.profiles.push(profile.clone());
-        self.load_profile_into_inputs(&profile, window, cx);
+        let id = profile.id.clone();
+        self.config.profiles.push(profile);
+        self.select_profile(&id, window, cx);
     }
 
     fn delete_selected_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.config.profiles.len() <= 1 {
-            self.error = Some("至少需要保留一个连接配置".to_owned());
-            cx.notify();
+        let Some(removing) = self.selected_profile_id().map(str::to_owned) else {
             return;
-        }
-        let removing = self.selected_id.clone();
+        };
         profiles::delete_password(&removing, self.config.use_system_keychain);
         self.config.profiles.retain(|p| p.id != removing);
-        if self.config.active_profile_id == removing
-            && let Some(first) = self.config.profiles.first()
-        {
-            self.config.active_profile_id = first.id.clone();
+        if self.config.active_profile_id == removing {
+            self.config.active_profile_id = self
+                .config
+                .profiles
+                .first()
+                .map(|profile| profile.id.clone())
+                .unwrap_or_default();
         }
-        if let Some(next) = self.config.profiles.first().cloned() {
-            self.load_profile_into_inputs(&next, window, cx);
+        if let Err(err) = profiles::save_config(&self.config) {
+            self.error = Some(err.to_string());
         }
-        let _ = profiles::save_config(&self.config);
         cx.emit(ConnectionModalEvent::ConfigUpdated(self.config.clone()));
+        if let Some(next) = self.config.profiles.first().map(|p| p.id.clone()) {
+            self.select_profile(&next, window, cx);
+        } else {
+            self.select_local(cx);
+        }
     }
 
     fn read_profile_draft(&self, cx: &App) -> Result<(ConnectionProfile, String), String> {
+        let id = self
+            .selected_profile_id()
+            .ok_or_else(|| "请先选择一个远程连接".to_owned())?;
         let origin = normalize_origin(self.origin_input.read(cx).value().as_ref())?;
         let name_raw = self.name_input.read(cx).value().trim().to_owned();
         let name = if name_raw.is_empty() { origin.clone() } else { name_raw };
-        let username = self.user_input.read(cx).value().trim().to_owned();
-        let password = self.pass_input.read(cx).value().to_string();
         Ok((
             ConnectionProfile {
-                id: self.selected_id.clone(),
+                id: id.to_owned(),
                 name,
                 origin,
-                username,
+                username: self.user_input.read(cx).value().trim().to_owned(),
                 accept_invalid_certs: self.accept_invalid_certs,
                 is_embedded: false,
             },
-            password,
+            self.pass_input.read(cx).value().to_string(),
         ))
     }
 
@@ -296,11 +304,7 @@ impl ConnectionModalView {
                             }
                         ));
                     }
-                    Ok(Err(err)) => {
-                        this.notice = None;
-                        this.error = Some(err.to_string());
-                    }
-                    Err(err) => {
+                    Ok(Err(err)) | Err(err) => {
                         this.notice = None;
                         this.error = Some(err.to_string());
                     }
@@ -342,14 +346,22 @@ impl ConnectionModalView {
             embedded: None,
         }));
         if let Some(warn) = pw_warn {
-            self.notice = Some(warn);
+            // Keep the dialog open so the credential-store warning is actually seen.
+            self.connected_embedded = false;
+            self.notice = None;
+            self.error = Some(warn);
+            cx.notify();
+            return;
         }
         cx.emit(ConnectionModalEvent::Close);
     }
 
     fn read_local_proxy_config(&self, cx: &App) -> Result<LocalProxyConfig, String> {
-        let port_str = self.lp_port.read(cx).value().trim().to_owned();
-        let port: u16 = port_str
+        let port: u16 = self
+            .lp_port
+            .read(cx)
+            .value()
+            .trim()
             .parse()
             .map_err(|_| "监听端口必须是 1~65535 的整数".to_owned())?;
         if port == 0 {
@@ -368,47 +380,47 @@ impl ConnectionModalView {
         })
     }
 
-    fn generate_ca(&mut self, cx: &mut Context<Self>) {
+    /// Persist the embedded proxy draft. Returns the saved config on success.
+    fn save_local_config(&mut self, cx: &mut Context<Self>) -> Option<LocalProxyConfig> {
         let cfg = match self.read_local_proxy_config(cx) {
             Ok(c) => c,
-            Err(err) => {
-                self.error = Some(err);
-                cx.notify();
-                return;
-            }
-        };
-        let cert_path = PathBuf::from(&cfg.ca_cert_path);
-        let key_path = PathBuf::from(&cfg.ca_key_path);
-        match local_proxy::generate_local_ca(&cert_path, &key_path) {
-            Ok(()) => {
-                self.error = None;
-                self.notice = Some(format!("已生成本地 MITM CA 证书：{}", cert_path.display()));
-            }
             Err(err) => {
                 self.notice = None;
-                self.error = Some(err.to_string());
-            }
-        }
-        cx.notify();
-    }
-
-    fn start_embedded_proxy(&mut self, cx: &mut Context<Self>) {
-        let cfg = match self.read_local_proxy_config(cx) {
-            Ok(c) => c,
-            Err(err) => {
                 self.error = Some(err);
                 cx.notify();
-                return;
+                return None;
             }
         };
         self.config.local_proxy = cfg.clone();
-        let _ = profiles::save_config(&self.config);
+        if let Err(err) = profiles::save_config(&self.config) {
+            self.notice = None;
+            self.error = Some(err.to_string());
+            cx.notify();
+            return None;
+        }
         cx.emit(ConnectionModalEvent::ConfigUpdated(self.config.clone()));
+        Some(cfg)
+    }
 
+    fn save_local(&mut self, cx: &mut Context<Self>) {
+        let Some(cfg) = self.save_local_config(cx) else {
+            return;
+        };
+        self.error = None;
+        self.notice = Some(if needs_restart(&cfg) {
+            "已保存，重启内置代理后生效".to_owned()
+        } else {
+            "已保存".to_owned()
+        });
+        cx.notify();
+    }
+
+    fn start_local(&mut self, cx: &mut Context<Self>) {
+        let Some(cfg) = self.save_local_config(cx) else {
+            return;
+        };
         match local_proxy::start_local_proxy(&cfg) {
             Ok(conn) => {
-                self.error = None;
-                self.notice = Some(format!("内置代理已启动并监听 {}", conn.origin));
                 cx.emit(ConnectionModalEvent::LocalProxyChanged);
                 cx.emit(ConnectionModalEvent::Connect(conn));
                 cx.emit(ConnectionModalEvent::Close);
@@ -421,11 +433,72 @@ impl ConnectionModalView {
         }
     }
 
-    fn stop_embedded_proxy(&mut self, cx: &mut Context<Self>) {
+    fn restart_local(&mut self, cx: &mut Context<Self>) {
+        let Some(cfg) = self.save_local_config(cx) else {
+            return;
+        };
+        self.busy = true;
+        self.error = None;
+        self.notice = Some("正在重启内置代理…".to_owned());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = crate::runtime::spawn(local_proxy::restart_local_proxy(cfg)).await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match result {
+                    Ok(Ok(conn)) => {
+                        this.error = None;
+                        this.notice = Some(format!("内置代理已按新配置重启，监听 {}", conn.origin));
+                        cx.emit(ConnectionModalEvent::LocalProxyChanged);
+                        if this.connected_embedded {
+                            cx.emit(ConnectionModalEvent::Connect(conn));
+                        }
+                    }
+                    Ok(Err(err)) | Err(err) => {
+                        this.notice = None;
+                        this.error = Some(err.to_string());
+                        cx.emit(ConnectionModalEvent::LocalProxyChanged);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn stop_local(&mut self, cx: &mut Context<Self>) {
         local_proxy::stop_local_proxy();
         self.error = None;
-        self.notice = Some("已停止内置本地代理（如开启了系统代理已自动还原）".to_owned());
+        self.notice = Some("已停止内置代理（如接管了系统代理，已自动还原）".to_owned());
         cx.emit(ConnectionModalEvent::LocalProxyChanged);
+        cx.notify();
+    }
+
+    fn switch_to_local(&mut self, cx: &mut Context<Self>) {
+        if let Some(conn) = local_proxy::active_connection() {
+            cx.emit(ConnectionModalEvent::Connect(conn));
+            cx.emit(ConnectionModalEvent::Close);
+        }
+    }
+
+    fn generate_ca(&mut self, cx: &mut Context<Self>) {
+        let cert_path = PathBuf::from(self.lp_ca_cert.read(cx).value().trim());
+        let key_path = PathBuf::from(self.lp_ca_key.read(cx).value().trim());
+        match local_proxy::generate_local_ca(&cert_path, &key_path) {
+            Ok(()) => {
+                self.error = None;
+                self.notice = Some(if local_proxy::status().running {
+                    format!("已生成新的 CA：{}。需重启内置代理并重新信任 CA 后生效", cert_path.display())
+                } else {
+                    format!("已生成新的 CA：{}。请点击「信任 CA」安装到系统", cert_path.display())
+                });
+            }
+            Err(err) => {
+                self.notice = None;
+                self.error = Some(err.to_string());
+            }
+        }
         cx.notify();
     }
 
@@ -460,91 +533,70 @@ impl ConnectionModalView {
         })
         .detach();
     }
+}
 
-    fn save_desktop_prefs(&mut self, cx: &mut Context<Self>) {
-        if let Err(err) = profiles::save_config(&self.config) {
-            self.error = Some(err.to_string());
-        } else {
-            cx.emit(ConnectionModalEvent::ConfigUpdated(self.config.clone()));
-            shell::sync_tray(cx);
-        }
-        cx.notify();
-    }
+fn needs_restart(draft: &LocalProxyConfig) -> bool {
+    local_proxy::running_config().is_some_and(|running| &running != draft)
 }
 
 impl Render for ConnectionModalView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let border = theme.border;
-        let bg = theme.background;
-        let muted_fg = theme.muted_foreground;
         let lp_status = local_proxy::status();
+        let max_size = modal_max_size(window);
 
         div()
+            .id("connection-modal")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|_, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    cx.emit(ConnectionModalEvent::Close);
+                }
+            }))
             .flex()
             .flex_col()
-            .w(px(760.))
-            .max_h(px(620.))
-            .bg(bg)
+            .w(rpx(820.))
+            .h(rpx(600.))
+            .max_w(max_size.width)
+            .max_h(max_size.height)
+            .bg(theme.background)
             .border_1()
             .border_color(border)
             .rounded(px(10.))
             .shadow_lg()
             .overflow_hidden()
             .child(
-                // Header
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(12.))
                     .px(px(16.))
                     .py(px(12.))
                     .border_b_1()
                     .border_color(border)
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .items_center()
-                            .gap(px(12.))
+                            .gap(px(10.))
                             .child(
                                 div()
+                                    .flex_none()
                                     .text_base()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child("连接与内置代理"),
+                                    .child("连接"),
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .gap(px(4.))
-                                    .child(
-                                        Button::new("tab-profiles")
-                                            .small()
-                                            .label("远程 / 多环境连接")
-                                            .when(self.tab == ModalTab::Profiles, |b| b.primary())
-                                            .when(self.tab != ModalTab::Profiles, |b| b.ghost())
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.tab = ModalTab::Profiles;
-                                                this.ensure_selected_password_loaded(window, cx);
-                                                this.error = None;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("tab-local-proxy")
-                                            .small()
-                                            .label(if lp_status.running {
-                                                "内置本地代理 ●"
-                                            } else {
-                                                "内置本地代理"
-                                            })
-                                            .when(self.tab == ModalTab::LocalProxy, |b| b.primary())
-                                            .when(self.tab != ModalTab::LocalProxy, |b| b.ghost())
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.tab = ModalTab::LocalProxy;
-                                                this.error = None;
-                                                cx.notify();
-                                            })),
-                                    ),
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("选择主窗口要查看和管理的代理"),
                             ),
                     )
                     .child(
@@ -552,9 +604,7 @@ impl Render for ConnectionModalView {
                             .ghost()
                             .small()
                             .label("×")
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                cx.emit(ConnectionModalEvent::Close);
-                            })),
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ConnectionModalEvent::Close))),
                     ),
             )
             .when_some(self.error.clone(), |el, err| {
@@ -579,522 +629,532 @@ impl Render for ConnectionModalView {
                         .child(msg),
                 )
             })
-            .child(match self.tab {
-                ModalTab::Profiles => self.render_profiles_tab(cx).into_any_element(),
-                ModalTab::LocalProxy => self.render_local_proxy_tab(&lp_status, muted_fg, cx).into_any_element(),
-            })
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.render_sidebar(&lp_status, cx))
+                    .child(match self.selection {
+                        Selection::Local => self.render_local_pane(&lp_status, cx).into_any_element(),
+                        Selection::Profile(_) => self.render_profile_pane(cx).into_any_element(),
+                    }),
+            )
     }
 }
 
 impl ConnectionModalView {
-    fn render_profiles_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&self, lp_status: &LocalProxyStatus, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let border = theme.border;
         let muted = theme.muted_foreground;
         let active_bg = theme.accent;
+        let success = theme.success;
+        let local_selected = self.selection == Selection::Local;
 
         div()
+            .w(rpx(240.))
+            .flex_shrink_0()
+            .border_r_1()
+            .border_color(border)
             .flex()
-            .flex_1()
-            .min_h(px(380.))
-            .overflow_hidden()
+            .flex_col()
             .child(
-                // Left profile list
                 div()
-                    .w(px(230.))
-                    .border_r_1()
-                    .border_color(border)
+                    .px(px(12.))
+                    .pt(px(10.))
+                    .pb(px(4.))
+                    .text_xs()
+                    .text_color(muted)
+                    .child("本机"),
+            )
+            .child(
+                div().px(px(6.)).child(
+                    list_item("conn-item-local", local_selected, active_bg)
+                        .on_click(cx.listener(|this, _, _, cx| this.select_local(cx)))
+                        .child(item_title("内置代理", self.connected_embedded, success))
+                        .child(
+                            div()
+                                .text_xs()
+                                .truncate()
+                                .when(lp_status.running, |d| {
+                                    d.text_color(success)
+                                        .child(format!("● 运行中 · {}", lp_status.listen_addr))
+                                })
+                                .when(!lp_status.running, |d| d.text_color(muted).child("○ 未启动")),
+                        ),
+                ),
+            )
+            .child(
+                div()
                     .flex()
-                    .flex_col()
+                    .items_center()
+                    .justify_between()
+                    .px(px(12.))
+                    .pt(px(12.))
+                    .pb(px(4.))
+                    .child(div().text_xs().text_color(muted).child("远程连接"))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .px(px(12.))
-                            .py(px(8.))
-                            .border_b_1()
-                            .border_color(border)
-                            .child(div().text_xs().text_color(muted).child("已保存连接"))
-                            .child(
-                                Button::new("add-profile")
-                                    .xsmall()
-                                    .label("+ 新建")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.new_profile(window, cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("profile-list-scroll")
-                            .flex_1()
-                            .overflow_y_scrollbar()
-                            .p(px(6.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .children(self.config.profiles.iter().map(|profile| {
-                                let selected = profile.id == self.selected_id;
-                                let is_active = profile.id == self.config.active_profile_id;
-                                let id = SharedString::from(format!("prof-{}", profile.id));
-                                let p_clone = profile.clone();
-                                div()
-                                    .id(id)
-                                    .px(px(10.))
-                                    .py(px(8.))
-                                    .rounded(px(6.))
-                                    .cursor_pointer()
-                                    .when(selected, |d| d.bg(active_bg))
-                                    .hover(|s| s.bg(active_bg.opacity(0.6)))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.load_profile_into_inputs(&p_clone, window, cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .truncate()
-                                                    .child(profile.name.clone()),
-                                            )
-                                            .when(is_active, |d| {
-                                                d.child(div().text_xs().text_color(theme.success).child("当前"))
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .truncate()
-                                            .child(profile.origin.clone()),
-                                    )
-                            })),
+                        Button::new("add-profile")
+                            .xsmall()
+                            .ghost()
+                            .label("+ 新建")
+                            .on_click(cx.listener(|this, _, window, cx| this.new_profile(window, cx))),
                     ),
             )
             .child(
-                // Right form
                 div()
+                    .id("profile-list-scroll")
                     .flex_1()
+                    .overflow_y_scrollbar()
+                    .px(px(6.))
+                    .pb(px(6.))
                     .flex()
                     .flex_col()
-                    .justify_between()
-                    .p(px(16.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(12.))
-                            .child(form_row("配置名称", Input::new(&self.name_input).small()))
-                            .child(form_row("服务地址 (Origin)", Input::new(&self.origin_input).small()))
-                            .child(form_row("用户名", Input::new(&self.user_input).small()))
-                            .child(form_row(
-                                match (self.config.use_system_keychain, cfg!(target_os = "windows")) {
-                                    (true, true) => "密码（Windows 凭据管理器）",
-                                    (true, false) => "密码（系统钥匙串）",
-                                    (false, true) => "密码（本地凭据文件）",
-                                    (false, false) => "密码（本地 0600 凭据文件）",
-                                },
-                                Input::new(&self.pass_input).small().mask_toggle(),
-                            ))
+                    .gap(px(4.))
+                    .when(self.config.profiles.is_empty(), |list| {
+                        list.child(
+                            div()
+                                .px(px(10.))
+                                .py(px(8.))
+                                .text_xs()
+                                .text_color(muted)
+                                .child("还没有远程连接"),
+                        )
+                    })
+                    .children(self.config.profiles.iter().map(|profile| {
+                        let selected = self.selected_profile_id() == Some(profile.id.as_str());
+                        let is_current = !self.connected_embedded && profile.id == self.config.active_profile_id;
+                        let id = profile.id.clone();
+                        list_item(SharedString::from(format!("prof-{}", profile.id)), selected, active_bg)
+                            .on_click(cx.listener(move |this, _, window, cx| this.select_profile(&id, window, cx)))
+                            .child(item_title(profile.name.clone(), is_current, success))
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .pt(px(4.))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .child(div().text_sm().child("允许自签 HTTPS 证书"))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(muted)
-                                                    .child("连接使用 --over-tls 自签证书的远程代理时开启"),
-                                            ),
-                                    )
-                                    .child(
-                                        Switch::new("accept-invalid-certs")
-                                            .checked(self.accept_invalid_certs)
-                                            .on_change(cx.listener(|this, checked, _, cx| {
-                                                this.accept_invalid_certs = *checked;
-                                                cx.notify();
-                                            })),
-                                    ),
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .truncate()
+                                    .child(profile.origin.clone()),
                             )
-                            .child(pref_switch_row(
-                                "pref-use-keychain",
-                                if cfg!(target_os = "windows") {
-                                    "使用 Windows 凭据管理器保存远程密码"
-                                } else {
-                                    "使用系统钥匙串保存远程密码"
-                                },
-                                if cfg!(target_os = "windows") {
-                                    "关闭时保存在当前用户 AppData 下的本地凭据文件"
-                                } else {
-                                    "关闭时保存在本机 0600 仅当前用户可读文件（重新编译未签名版不弹 macOS 钥匙串授权）"
-                                },
-                                self.config.use_system_keychain,
-                                muted,
-                                cx.listener(|this, checked, window, cx| {
-                                    this.config.use_system_keychain = *checked;
-                                    this.password_loaded_for = None;
-                                    this.ensure_selected_password_loaded(window, cx);
-                                    this.save_desktop_prefs(cx);
-                                }),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .pt(px(12.))
-                            .border_t_1()
-                            .border_color(border)
-                            .child(
-                                Button::new("delete-profile")
-                                    .danger()
-                                    .ghost()
-                                    .small()
-                                    .label("删除此配置")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.delete_selected_profile(window, cx);
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap(px(8.))
-                                    .child(
-                                        Button::new("test-conn")
-                                            .small()
-                                            .label(if self.busy { "测试中…" } else { "测试连接" })
-                                            .loading(self.busy)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.test_connection(cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("save-connect")
-                                            .primary()
-                                            .small()
-                                            .label("保存并连接")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.save_and_connect(cx);
-                                            })),
-                                    ),
-                            ),
-                    ),
+                    })),
+            )
+            .child(
+                div().p(px(8.)).border_t_1().border_color(border).child(
+                    Button::new("open-prefs")
+                        .xsmall()
+                        .ghost()
+                        .w_full()
+                        .label("⚙ 偏好设置（系统代理、托盘、自启…）")
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(ConnectionModalEvent::OpenPreferences))),
+                ),
             )
     }
 
-    fn render_local_proxy_tab(
-        &self, status: &local_proxy::LocalProxyStatus, muted: gpui::Hsla, cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_local_pane(&self, status: &LocalProxyStatus, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let border = theme.border;
+        let muted = theme.muted_foreground;
+        let warning = theme.warning;
         let cert_exists = std::path::Path::new(self.lp_ca_cert.read(cx).value().trim()).exists();
+        let restart_needed = self
+            .read_local_proxy_config(cx)
+            .map(|draft| needs_restart(&draft))
+            .unwrap_or(status.running);
 
-        div()
-            .flex_1()
+        let status_card = div()
+            .p(px(12.))
+            .rounded(px(6.))
+            .bg(theme.secondary)
             .flex()
-            .flex_col()
-            .overflow_hidden()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
             .child(
                 div()
-                    .id("local-proxy-scroll")
-                    .flex_1()
-                    .overflow_y_scrollbar()
-                    .p(px(16.))
                     .flex()
                     .flex_col()
-                    .gap(px(10.))
+                    .gap(px(2.))
+                    .min_w_0()
                     .child(
                         div()
-                            .p(px(10.))
-                            .rounded(px(6.))
-                            .bg(theme.secondary)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
-                                    .child(div().text_sm().font_weight(gpui::FontWeight::MEDIUM).child(
-                                        if status.running {
-                                            format!("内置 rust_http_proxy 运行中 · {}", status.listen_addr)
-                                        } else {
-                                            "内置 rust_http_proxy 未启动".to_owned()
-                                        },
-                                    ))
-                                    .child(div().text_xs().text_color(muted).child(
-                                        if status.running {
-                                            format!("代理地址：{}（进程内零 HTTP 内存直连管理，代理端口供流量转发）", status.origin)
-                                        } else {
-                                            "进程内直接启动 rust_http_proxy，桌面端通过内存通道直连管理（不走 loopback HTTP/SSE）".to_owned()
-                                        },
-                                    )),
-                            )
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::MEDIUM)
                             .child(if status.running {
-                                div()
-                                    .flex()
-                                    .gap(px(6.))
-                                    .child(
-                                        Button::new("reconnect-lp")
-                                            .small()
-                                            .primary()
-                                            .label("切换到此代理")
-                                            .on_click(cx.listener(|_, _, _, cx| {
-                                                if let Some(conn) = local_proxy::active_connection() {
-                                                    cx.emit(ConnectionModalEvent::Connect(conn));
-                                                    cx.emit(ConnectionModalEvent::Close);
-                                                }
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("stop-lp")
-                                            .danger()
-                                            .small()
-                                            .label("停止内置代理")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.stop_embedded_proxy(cx);
-                                            })),
-                                    )
-                                    .into_any_element()
+                                format!("运行中 · 监听 {}", status.listen_addr)
                             } else {
-                                Button::new("start-lp")
-                                    .primary()
-                                    .small()
-                                    .label("启动并直连")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.start_embedded_proxy(cx);
-                                    }))
-                                    .into_any_element()
+                                "未启动".to_owned()
                             }),
                     )
                     .child(
                         div()
-                            .flex()
-                            .gap(px(10.))
-                            .child(div().flex_1().child(form_row("监听 IP", Input::new(&self.lp_host).small())))
-                            .child(div().w(px(140.)).child(form_row("端口", Input::new(&self.lp_port).small()))),
+                            .text_xs()
+                            .text_color(muted)
+                            .child("在本应用进程内运行 rust_http_proxy，主窗口直接管理，无需账号密码"),
+                    ),
+            )
+            .when(status.running, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .gap(px(6.))
+                        .when(!self.connected_embedded, |d| {
+                            d.child(
+                                Button::new("switch-lp")
+                                    .small()
+                                    .primary()
+                                    .label("切换到内置代理")
+                                    .on_click(cx.listener(|this, _, _, cx| this.switch_to_local(cx))),
+                            )
+                        })
+                        .child(
+                            Button::new("stop-lp")
+                                .small()
+                                .danger()
+                                .ghost()
+                                .label("停止")
+                                .on_click(cx.listener(|this, _, _, cx| this.stop_local(cx))),
+                        ),
+                )
+            });
+
+        let advanced = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(form_row("Web 管理面板用户名", Input::new(&self.lp_user).small())),
                     )
                     .child(
                         div()
-                            .flex()
-                            .gap(px(10.))
-                            .child(div().flex_1().child(form_row("Web /mitm 用户名（可选）", Input::new(&self.lp_user).small())))
-                            .child(div().flex_1().child(form_row("Web /mitm 密码（可选）", Input::new(&self.lp_pass).small().mask_toggle()))),
-                    )
+                            .flex_1()
+                            .child(form_row("Web 管理面板密码", Input::new(&self.lp_pass).small().mask_toggle())),
+                    ),
+            )
+            .child(hint("填写后可在浏览器打开 <代理地址>/mitm 管理；桌面端本身不需要这组账号", muted))
+            .child(form_row("启动时附加的解密域名后缀", Input::new(&self.lp_suffixes).small()))
+            .child(hint("以启动参数形式加载，侧栏显示「参数」标记且不能在面板删除；日常使用建议直接在侧栏添加", muted))
+            .child(crate::ui::pref_switch_row(
+                "lp-force-dump",
+                "启动时强制开启明文抓取（--mitm-dump）",
+                "开启后顶部工具栏的明文抓取开关会被锁定",
+                self.lp_force_dump,
+                muted,
+                cx.listener(|this, checked, _, cx| {
+                    this.lp_force_dump = *checked;
+                    cx.notify();
+                }),
+            ));
+
+        let content = div()
+            .id("local-proxy-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .p(px(16.))
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(status_card)
+            .child(
+                section("监听地址").child(
+                    div()
+                        .flex()
+                        .gap(px(10.))
+                        .child(div().flex_1().child(form_row("IP", Input::new(&self.lp_host).small())))
+                        .child(
+                            div()
+                                .w(rpx(140.))
+                                .child(form_row("端口", Input::new(&self.lp_port).small())),
+                        ),
+                ),
+            )
+            .child(
+                section("MITM 证书")
                     .child(
                         div()
                             .flex()
                             .items_end()
                             .gap(px(8.))
-                            .child(div().flex_1().child(form_row("CA 证书路径 (PEM)", Input::new(&self.lp_ca_cert).small())))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(form_row("CA 证书 (PEM)", Input::new(&self.lp_ca_cert).small())),
+                            )
                             .child(
                                 Button::new("gen-ca")
                                     .small()
-                                    .label(if cert_exists { "重新生成 CA" } else { "生成本地 CA" })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.generate_ca(cx);
-                                    })),
+                                    .label(if cert_exists { "重新生成" } else { "生成 CA" })
+                                    .on_click(cx.listener(|this, _, _, cx| this.generate_ca(cx))),
                             )
                             .child(
                                 Button::new("trust-ca")
                                     .small()
                                     .primary()
                                     .loading(self.busy)
-                                    .label("一键信任 CA")
-                                    .tooltip("将本地 MITM CA 安装到当前用户系统信任库")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.trust_ca(cx);
-                                    })),
+                                    .label("信任 CA")
+                                    .tooltip("将 CA 证书安装到当前用户的系统信任库")
+                                    .on_click(cx.listener(|this, _, _, cx| this.trust_ca(cx))),
                             ),
                     )
-                    .child(form_row("CA 私钥路径 (PEM)", Input::new(&self.lp_ca_key).small()))
-                    .child(form_row("SQLite 数据库路径", Input::new(&self.lp_db_file).small()))
-                    .child(form_row("启动参数默认域名后缀（可选）", Input::new(&self.lp_suffixes).small()))
+                    .child(form_row("CA 私钥 (PEM)", Input::new(&self.lp_ca_key).small()))
+                    .child(hint(
+                        if cert_exists {
+                            "证书已存在。设备需信任此 CA，否则解密 HTTPS 时会报证书错误"
+                        } else {
+                            "证书文件不存在，启动时会自动生成"
+                        },
+                        muted,
+                    )),
+            )
+            .child(section("数据存储").child(form_row("SQLite 数据库", Input::new(&self.lp_db_file).small())))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        div().child(
+                            Button::new("toggle-advanced")
+                                .xsmall()
+                                .ghost()
+                                .label(if self.show_advanced {
+                                    "▾ 高级设置"
+                                } else {
+                                    "▸ 高级设置"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_advanced = !this.show_advanced;
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+                    .when(self.show_advanced, |d| d.child(advanced)),
+            );
+
+        let footer = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .px(px(16.))
+            .py(px(10.))
+            .border_t_1()
+            .border_color(border)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(warning)
+                    .when(status.running && restart_needed, |d| d.child("配置已修改，重启后生效")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .gap(px(8.))
+                    .child(
+                        Button::new("save-lp")
+                            .small()
+                            .outline()
+                            .label("保存")
+                            .on_click(cx.listener(|this, _, _, cx| this.save_local(cx))),
+                    )
+                    .child(if status.running {
+                        Button::new("restart-lp")
+                            .small()
+                            .primary()
+                            .loading(self.busy)
+                            .label("保存并重启")
+                            .on_click(cx.listener(|this, _, _, cx| this.restart_local(cx)))
+                    } else {
+                        Button::new("start-lp")
+                            .small()
+                            .primary()
+                            .label("保存并启动")
+                            .on_click(cx.listener(|this, _, _, cx| this.start_local(cx)))
+                    }),
+            );
+
+        div().flex_1().min_w_0().flex().flex_col().child(content).child(footer)
+    }
+
+    fn render_profile_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let border = theme.border;
+        let muted = theme.muted_foreground;
+        let is_current = !self.connected_embedded && self.selected_profile_id() == Some(&self.config.active_profile_id);
+        let password_store = match (self.config.use_system_keychain, cfg!(target_os = "windows")) {
+            (true, true) => "Windows 凭据管理器",
+            (true, false) => "系统钥匙串",
+            (false, _) => "本地凭据文件",
+        };
+
+        let content = div()
+            .id("profile-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .p(px(16.))
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(hint(
+                "连接到另一台机器上运行的 rust_http_proxy（需开启 --mitm-users），通过 HTTP 管理接口查看和管理",
+                muted,
+            ))
+            .child(form_row("名称", Input::new(&self.name_input).small()))
+            .child(form_row("服务地址", Input::new(&self.origin_input).small()))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(10.))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .pt(px(4.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(div().text_sm().child("启动时强制开启明文抓取 (--mitm-dump)"))
-                                    .child(div().text_xs().text_color(muted).child("不勾选时可在顶部工具栏随时开关明文抓取")),
-                            )
-                            .child(
-                                Switch::new("lp-force-dump")
-                                    .checked(self.lp_force_dump)
-                                    .on_change(cx.listener(|this, checked, _, cx| {
-                                        this.lp_force_dump = *checked;
-                                        cx.notify();
-                                    })),
-                            ),
+                            .flex_1()
+                            .child(form_row("用户名", Input::new(&self.user_input).small())),
                     )
                     .child(
-                        // Native desktop residency & OS integration settings
                         div()
-                            .p(px(12.))
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(border)
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child("原生桌面常驻与系统集成"),
-                            )
-                            .child(pref_switch_row(
-                                "pref-sys-proxy",
-                                "接管操作系统 HTTP/HTTPS 代理",
-                                "开启后自动保存原代理配置，停止代理或退出应用时自动还原防断网",
-                                system_proxy::is_enabled(),
-                                muted,
-                                cx.listener(|this, _, _, cx| {
-                                    match shell::toggle_system_proxy(None) {
-                                        Ok(true) => {
-                                            this.error = None;
-                                            this.notice = Some("已接管系统代理".to_owned());
-                                        }
-                                        Ok(false) => {
-                                            this.error = None;
-                                            this.notice = Some("已还原系统代理设置".to_owned());
-                                        }
-                                        Err(err) => {
-                                            this.notice = None;
-                                            this.error = Some(err.to_string());
-                                        }
-                                    }
-                                    cx.emit(ConnectionModalEvent::LocalProxyChanged);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(pref_switch_row(
-                                "pref-autostart-lp",
-                                "打开应用时自动启动内置代理",
-                                "无需每次手动点击启动，启动即可直接抓包",
-                                self.config.auto_start_local_proxy,
-                                muted,
-                                cx.listener(|this, checked, _, cx| {
-                                    this.config.auto_start_local_proxy = *checked;
-                                    this.save_desktop_prefs(cx);
-                                }),
-                            ))
-                            .child(pref_switch_row(
-                                "pref-close-tray",
-                                if cfg!(target_os = "windows") {
-                                    "关闭窗口时驻留系统托盘"
-                                } else {
-                                    "关闭窗口时驻留菜单栏 / 系统托盘"
-                                },
-                                "点击窗口关闭按钮不退出程序，代理持续在后台运行",
-                                self.config.close_to_tray,
-                                muted,
-                                cx.listener(|this, checked, _, cx| {
-                                    this.config.close_to_tray = *checked;
-                                    this.save_desktop_prefs(cx);
-                                }),
-                            ))
-                            .children(cfg!(target_os = "macos").then(|| {
-                                pref_switch_row(
-                                    "pref-hide-dock",
-                                    "隐藏窗口时隐藏 Dock 图标（macOS）",
-                                    "仅保留顶部菜单栏图标，点击图标可随时重新唤起主窗口",
-                                    self.config.hide_dock_when_closed,
-                                    muted,
-                                    cx.listener(|this, checked, _, cx| {
-                                        this.config.hide_dock_when_closed = *checked;
-                                        this.save_desktop_prefs(cx);
-                                    }),
-                                )
-                            }))
-                            .child(pref_switch_row(
-                                "pref-login-autostart",
-                                if cfg!(target_os = "windows") {
-                                    "登录系统时自动启动（静默驻留系统托盘）"
-                                } else {
-                                    "登录系统时自动启动（静默驻留菜单栏）"
-                                },
-                                "macOS 写入用户级 LaunchAgent，Windows 写入当前用户 Run 注册表",
-                                native_os::is_autostart_enabled(),
-                                muted,
-                                cx.listener(|this, checked, _, cx| {
-                                    match native_os::set_autostart(*checked) {
-                                        Ok(()) => {
-                                            this.error = None;
-                                            this.notice = Some(if *checked {
-                                                "已开启登录时静默自启".to_owned()
-                                            } else {
-                                                "已关闭登录时自启".to_owned()
-                                            });
-                                        }
-                                        Err(err) => {
-                                            this.notice = None;
-                                            this.error = Some(err.to_string());
-                                        }
-                                    }
-                                    shell::sync_tray(cx);
-                                    cx.notify();
-                                }),
-                            )),
+                            .flex_1()
+                            .child(form_row("密码", Input::new(&self.pass_input).small().mask_toggle())),
                     ),
             )
+            .child(hint(format!("密码保存在{password_store}，可在偏好设置中更改"), muted))
+            .child(crate::ui::pref_switch_row(
+                "accept-invalid-certs",
+                "允许自签 HTTPS 证书",
+                "连接使用 --over-tls 自签证书的服务时开启",
+                self.accept_invalid_certs,
+                muted,
+                cx.listener(|this, checked, _, cx| {
+                    this.accept_invalid_certs = *checked;
+                    cx.notify();
+                }),
+            ));
+
+        let delete_controls = if self.confirm_delete_profile {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(div().text_xs().text_color(theme.danger).child("确认删除此连接？"))
+                .child(
+                    Button::new("delete-profile-ok")
+                        .small()
+                        .danger()
+                        .label("删除")
+                        .on_click(cx.listener(|this, _, window, cx| this.delete_selected_profile(window, cx))),
+                )
+                .child(
+                    Button::new("delete-profile-cancel")
+                        .small()
+                        .ghost()
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.confirm_delete_profile = false;
+                            cx.notify();
+                        })),
+                )
+        } else {
+            div().child(
+                Button::new("delete-profile")
+                    .danger()
+                    .ghost()
+                    .small()
+                    .label("删除")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.confirm_delete_profile = true;
+                        cx.notify();
+                    })),
+            )
+        };
+
+        let footer = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .px(px(16.))
+            .py(px(10.))
+            .border_t_1()
+            .border_color(border)
+            .child(delete_controls)
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .gap(px(8.))
+                    .child(
+                        Button::new("test-conn")
+                            .small()
+                            .outline()
+                            .label(if self.busy { "测试中…" } else { "测试连接" })
+                            .loading(self.busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.test_connection(cx))),
+                    )
+                    .child(
+                        Button::new("save-connect")
+                            .primary()
+                            .small()
+                            .label(if is_current {
+                                "保存并重新连接"
+                            } else {
+                                "保存并连接"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.save_and_connect(cx))),
+                    ),
+            );
+
+        div().flex_1().min_w_0().flex().flex_col().child(content).child(footer)
     }
 }
 
-fn form_row(label: &str, control: impl IntoElement) -> impl IntoElement {
+fn list_item(id: impl Into<gpui::ElementId>, selected: bool, active_bg: Hsla) -> gpui::Stateful<Div> {
     div()
+        .id(id)
+        .px(px(10.))
+        .py(px(8.))
+        .rounded(px(6.))
+        .cursor_pointer()
         .flex()
         .flex_col()
-        .gap(px(4.))
-        .child(
-            div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .child(label.to_owned()),
-        )
-        .child(control)
+        .gap(px(2.))
+        .when(selected, |d| d.bg(active_bg))
+        .hover(|s| s.bg(active_bg.opacity(0.6)))
 }
 
-fn pref_switch_row(
-    id: &'static str, title: &str, subtitle: &str, checked: bool, muted: gpui::Hsla,
-    on_change: impl Fn(&bool, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
+fn item_title(title: impl Into<SharedString>, is_current: bool, success: Hsla) -> Div {
     div()
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(12.))
+        .gap(px(6.))
         .child(
             div()
-                .flex()
-                .flex_col()
-                .gap(px(1.))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .child(title.to_owned()),
-                )
-                .child(div().text_xs().text_color(muted).child(subtitle.to_owned())),
+                .text_sm()
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .truncate()
+                .child(title.into()),
         )
-        .child(Switch::new(id).small().checked(checked).on_change(on_change))
+        .when(is_current, |d| d.child(div().flex_shrink_0().text_xs().text_color(success).child("当前")))
+}
+
+fn section(title: &'static str) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(div().text_xs().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+}
+
+fn hint(text: impl Into<SharedString>, muted: Hsla) -> Div {
+    div().text_xs().text_color(muted).child(text.into())
 }
