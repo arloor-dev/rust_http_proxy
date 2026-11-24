@@ -1,0 +1,553 @@
+//! Desktop shell lifecycle coordinator:
+//! - Single-process menu bar (macOS) / system tray (Windows & Linux) residency
+//! - Native application menus and keyboard shortcuts (Cmd+W hide, Cmd+Q quit, Cmd+, settings)
+//! - Bridging tray actions to the live GPUI window or directly to the in-process proxy when hidden
+
+use gpui::{
+    ActivationPolicy, App, AppContext as _, Bounds, Global, KeyBinding, Menu, MenuItem, OsAction, Size, WeakEntity,
+    Window, WindowBounds, WindowHandle, WindowOptions, actions, px,
+};
+use gpui_component::Root;
+use rust_http_proxy::mitm_embedded::MitmSettingsPatch;
+
+use crate::local_proxy;
+use crate::native_os;
+use crate::profiles;
+use crate::system_proxy;
+use crate::tray::{TrayAction, TrayController, TraySnapshot};
+use crate::ui::app::MitmDesktopApp;
+
+actions!(
+    mitm_desktop,
+    [
+        QuitApp,
+        HideApp,
+        HideToTray,
+        MinimizeWindow,
+        OpenSettings,
+        ShowMainWindow,
+        RefreshView,
+        FocusSearch,
+        OpenClearConfirm,
+        OpenStubRules,
+        OpenRecentRequests,
+        ToggleCapture,
+        ToggleSystemProxy,
+    ]
+);
+
+#[cfg(target_os = "macos")]
+fn default_keybindings() -> Vec<KeyBinding> {
+    vec![
+        KeyBinding::new("cmd-q", QuitApp, None),
+        KeyBinding::new("cmd-h", HideApp, None),
+        KeyBinding::new("cmd-w", HideToTray, None),
+        KeyBinding::new("cmd-m", MinimizeWindow, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("cmd-r", RefreshView, None),
+        KeyBinding::new("f5", RefreshView, None),
+        KeyBinding::new("cmd-f", FocusSearch, None),
+        KeyBinding::new("cmd-k", OpenClearConfirm, None),
+        KeyBinding::new("cmd-shift-s", OpenStubRules, None),
+        KeyBinding::new("cmd-shift-l", OpenRecentRequests, None),
+        KeyBinding::new("cmd-e", ToggleCapture, None),
+        KeyBinding::new("cmd-shift-p", ToggleSystemProxy, None),
+    ]
+}
+
+#[cfg(not(target_os = "macos"))]
+fn default_keybindings() -> Vec<KeyBinding> {
+    vec![
+        KeyBinding::new("ctrl-q", QuitApp, None),
+        KeyBinding::new("ctrl-w", HideToTray, None),
+        KeyBinding::new("ctrl-,", OpenSettings, None),
+        KeyBinding::new("ctrl-r", RefreshView, None),
+        KeyBinding::new("f5", RefreshView, None),
+        KeyBinding::new("ctrl-f", FocusSearch, None),
+        KeyBinding::new("ctrl-k", OpenClearConfirm, None),
+        KeyBinding::new("ctrl-shift-s", OpenStubRules, None),
+        KeyBinding::new("ctrl-shift-l", OpenRecentRequests, None),
+        KeyBinding::new("ctrl-e", ToggleCapture, None),
+        KeyBinding::new("ctrl-shift-p", ToggleSystemProxy, None),
+    ]
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TrayAppMirror {
+    pub capture_enabled: bool,
+    pub capture_locked: bool,
+    pub origin: String,
+}
+
+pub struct AppShellGlobal {
+    pub tray: Option<TrayController>,
+    pub main_window: Option<WindowHandle<Root>>,
+    pub app_entity: Option<WeakEntity<MitmDesktopApp>>,
+    pub mirror: TrayAppMirror,
+    pub quitting: bool,
+}
+
+impl Global for AppShellGlobal {}
+
+fn with_app_deferred(
+    cx: &mut App, f: impl FnOnce(&mut MitmDesktopApp, &mut Window, &mut gpui::Context<MitmDesktopApp>) + 'static,
+) {
+    // Global `cx.on_action` callbacks run while the active window is still leased by
+    // `window.update(...)`. Always defer before calling `WindowHandle::update`, otherwise
+    // GPUI rejects the re-entrant window borrow and the shortcut silently fails.
+    cx.defer(move |cx| {
+        if let Some((win, app)) = cx.try_global::<AppShellGlobal>().and_then(|s| {
+            let win = s.main_window?;
+            let app = s.app_entity.as_ref()?.upgrade()?;
+            Some((win, app))
+        }) {
+            let _ = win.update(cx, |_, window, cx| {
+                app.update(cx, |this, cx| f(this, window, cx));
+            });
+        }
+    });
+}
+
+pub fn install_native_menus(cx: &mut App) {
+    cx.bind_keys(default_keybindings());
+
+    cx.on_action(|_: &QuitApp, cx| {
+        cx.defer(request_quit);
+    });
+    cx.on_action(|_: &HideApp, cx| {
+        cx.hide();
+    });
+    cx.on_action(|_: &HideToTray, cx| {
+        cx.defer(handle_close_window_shortcut);
+    });
+    cx.on_action(|_: &MinimizeWindow, cx| {
+        cx.defer(|cx| {
+            if let Some(handle) = cx.try_global::<AppShellGlobal>().and_then(|s| s.main_window) {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.minimize_window();
+                });
+            }
+        });
+    });
+    cx.on_action(|_: &OpenSettings, cx| {
+        cx.defer(show_and_open_settings);
+    });
+    cx.on_action(|_: &ShowMainWindow, cx| {
+        cx.defer(show_main_window);
+    });
+    cx.on_action(|_: &RefreshView, cx| {
+        with_app_deferred(cx, |this, window, cx| {
+            this.refresh_from_shell(window, cx);
+        });
+    });
+    cx.on_action(|_: &FocusSearch, cx| {
+        with_app_deferred(cx, |this, window, cx| {
+            this.focus_search_from_shell(window, cx);
+        });
+    });
+    cx.on_action(|_: &OpenClearConfirm, cx| {
+        with_app_deferred(cx, |this, window, cx| {
+            this.open_clear_confirm_from_shell(window, cx);
+        });
+    });
+    cx.on_action(|_: &OpenStubRules, cx| {
+        with_app_deferred(cx, |this, window, cx| {
+            this.open_stub_rules_from_shell(window, cx);
+        });
+    });
+    cx.on_action(|_: &OpenRecentRequests, cx| {
+        with_app_deferred(cx, |this, window, cx| {
+            this.open_recent_requests_from_shell(window, cx);
+        });
+    });
+    cx.on_action(|_: &ToggleCapture, cx| {
+        cx.defer(|cx| handle_tray_action(TrayAction::ToggleCapture, cx));
+    });
+    cx.on_action(|_: &ToggleSystemProxy, cx| {
+        cx.defer(|cx| handle_tray_action(TrayAction::ToggleSystemProxy, cx));
+    });
+
+    cx.set_menus(vec![
+        Menu::new("MITM Desktop").items([
+            MenuItem::action("打开主窗口", ShowMainWindow),
+            MenuItem::action("连接与本地代理设置…", OpenSettings),
+            MenuItem::separator(),
+            #[cfg(target_os = "macos")]
+            MenuItem::action("隐藏 MITM Desktop", HideApp),
+            #[cfg(target_os = "macos")]
+            MenuItem::separator(),
+            MenuItem::action("退出 MITM Desktop", QuitApp),
+        ]),
+        Menu::new("编辑").items([
+            MenuItem::os_action("撤销", gpui_component::input::Undo, OsAction::Undo),
+            MenuItem::os_action("重做", gpui_component::input::Redo, OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action("剪切", gpui_component::input::Cut, OsAction::Cut),
+            MenuItem::os_action("复制", gpui_component::input::Copy, OsAction::Copy),
+            MenuItem::os_action("粘贴", gpui_component::input::Paste, OsAction::Paste),
+            MenuItem::os_action("全选", gpui_component::input::SelectAll, OsAction::SelectAll),
+            MenuItem::separator(),
+            MenuItem::action("搜索 URL", FocusSearch),
+        ]),
+        Menu::new("视图").items([
+            MenuItem::action("刷新记录", RefreshView),
+            MenuItem::action("切换明文抓取", ToggleCapture),
+            MenuItem::action("切换系统代理", ToggleSystemProxy),
+            MenuItem::separator(),
+            MenuItem::action("Stub 规则管理…", OpenStubRules),
+            MenuItem::action("最近代理请求…", OpenRecentRequests),
+            MenuItem::separator(),
+            MenuItem::action("清空记录…", OpenClearConfirm),
+        ]),
+        Menu::new("窗口").items([
+            #[cfg(target_os = "macos")]
+            MenuItem::action("最小化", MinimizeWindow),
+            MenuItem::action("关闭窗口到菜单栏", HideToTray),
+            MenuItem::separator(),
+            MenuItem::action("打开主窗口", ShowMainWindow),
+        ]),
+    ]);
+}
+
+pub fn build_tray_snapshot(cx: &App) -> TraySnapshot {
+    let lp = local_proxy::status();
+    let sys_enabled = system_proxy::is_enabled();
+    let autostart = native_os::is_autostart_enabled();
+
+    // Never call `entity.read(cx)` here: `sync_tray` may be invoked from inside an active
+    // `MitmDesktopApp` mutable update, which would trigger GPUI's `double_lease_panic`.
+    let (capture_enabled, capture_locked, conn_origin) = if let Some(handle) = local_proxy::active_handle() {
+        let s = handle.settings();
+        (s.capture_enabled, s.capture_cli_managed, lp.origin.clone())
+    } else if let Some(shell) = cx.try_global::<AppShellGlobal>() {
+        (shell.mirror.capture_enabled, shell.mirror.capture_locked, shell.mirror.origin.clone())
+    } else {
+        (false, false, String::new())
+    };
+
+    let status_line = if lp.running {
+        if sys_enabled {
+            format!("● 内置代理 {}（系统代理已接管）", lp.listen_addr)
+        } else {
+            format!("● 内置代理 {}", lp.listen_addr)
+        }
+    } else if !conn_origin.is_empty() {
+        format!("○ 远程连接 {conn_origin}")
+    } else {
+        "○ 内置代理未启动".to_owned()
+    };
+
+    TraySnapshot {
+        status_line,
+        capture_enabled,
+        capture_locked,
+        system_proxy_enabled: sys_enabled,
+        local_proxy_running: lp.running,
+        autostart_enabled: autostart,
+    }
+}
+
+pub fn update_tray_mirror(capture_enabled: bool, capture_locked: bool, origin: String, cx: &mut App) {
+    if cx.has_global::<AppShellGlobal>() {
+        let shell = cx.global_mut::<AppShellGlobal>();
+        shell.mirror = TrayAppMirror {
+            capture_enabled,
+            capture_locked,
+            origin,
+        };
+    }
+    sync_tray(cx);
+}
+
+pub fn sync_tray(cx: &App) {
+    let snapshot = build_tray_snapshot(cx);
+    if let Some(shell) = cx.try_global::<AppShellGlobal>()
+        && let Some(tray) = &shell.tray
+    {
+        tray.sync_state(&snapshot);
+    }
+}
+
+pub fn show_main_window(cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    {
+        cx.set_activation_policy(ActivationPolicy::Regular);
+        cx.activate(true);
+    }
+
+    if let Some(handle) = cx.try_global::<AppShellGlobal>().and_then(|s| s.main_window) {
+        let app_weak = cx.try_global::<AppShellGlobal>().and_then(|s| s.app_entity.clone());
+        if handle
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                if window.focused(cx).is_none()
+                    && let Some(app) = app_weak.as_ref().and_then(WeakEntity::upgrade)
+                {
+                    app.update(cx, |this, cx| this.focus_root(window, cx));
+                }
+            })
+            .is_ok()
+        {
+            return;
+        }
+        // Stale window handle; clear before opening a new one.
+        if cx.has_global::<AppShellGlobal>() {
+            let shell = cx.global_mut::<AppShellGlobal>();
+            shell.main_window = None;
+            shell.app_entity = None;
+        }
+    }
+
+    let bounds = Bounds::centered(None, Size::new(px(1420.), px(880.)), cx);
+    let window_options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        ..Default::default()
+    };
+
+    if let Ok(handle) = cx.open_window(window_options, |window, cx| {
+        window.set_window_title("rust_http_proxy · MITM Desktop");
+        window.on_window_should_close(cx, |window, cx| {
+            let quitting = cx.try_global::<AppShellGlobal>().map(|s| s.quitting).unwrap_or(false);
+            if quitting {
+                return true;
+            }
+            let close_to_tray = profiles::load_config().close_to_tray;
+            if !close_to_tray {
+                request_quit(cx);
+                return true;
+            }
+            hide_to_tray(window, cx)
+        });
+        let view = cx.new(|cx| MitmDesktopApp::new(window, cx));
+        let weak = view.downgrade();
+        if cx.has_global::<AppShellGlobal>() {
+            cx.global_mut::<AppShellGlobal>().app_entity = Some(weak);
+        }
+        cx.new(|cx| Root::new(view, window, cx))
+    }) {
+        if cx.has_global::<AppShellGlobal>() {
+            cx.global_mut::<AppShellGlobal>().main_window = Some(handle);
+        }
+        let _ = handle.update(cx, |_, window, _| {
+            window.activate_window();
+        });
+    }
+    sync_tray(cx);
+}
+
+/// Handle `Cmd+W` / `Ctrl+W` consistently with clicking the window close button.
+fn handle_close_window_shortcut(cx: &mut App) {
+    let close_to_tray = profiles::load_config().close_to_tray;
+    if !close_to_tray {
+        request_quit(cx);
+        return;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        hide_to_tray_macos(cx);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let handle = cx.try_global::<AppShellGlobal>().and_then(|s| s.main_window);
+        if cx.has_global::<AppShellGlobal>() {
+            let shell = cx.global_mut::<AppShellGlobal>();
+            shell.main_window = None;
+            shell.app_entity = None;
+        }
+        if let Some(handle) = handle {
+            let _ = handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn hide_to_tray_macos(cx: &mut App) {
+    cx.hide();
+    if profiles::load_config().hide_dock_when_closed {
+        cx.set_activation_policy(ActivationPolicy::Accessory);
+    }
+}
+
+/// Hide the window to menu bar / tray. Returns `true` if the OS should destroy the window
+/// (Windows/Linux), or `false` if we kept it alive while hidden (macOS).
+pub fn hide_to_tray(_window: &mut Window, cx: &mut App) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        hide_to_tray_macos(cx);
+        false
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        if cx.has_global::<AppShellGlobal>() {
+            let shell = cx.global_mut::<AppShellGlobal>();
+            shell.main_window = None;
+            shell.app_entity = None;
+        }
+        true
+    }
+}
+
+pub fn show_and_open_settings(cx: &mut App) {
+    show_main_window(cx);
+    if let Some((win, app)) = cx.try_global::<AppShellGlobal>().and_then(|s| {
+        let win = s.main_window?;
+        let app = s.app_entity.as_ref()?.upgrade()?;
+        Some((win, app))
+    }) {
+        let _ = win.update(cx, |_, window, cx| {
+            app.update(cx, |this, cx| {
+                this.open_settings_from_shell(true, window, cx);
+            });
+        });
+    }
+}
+
+pub fn toggle_system_proxy(preferred_origin: Option<&str>) -> anyhow::Result<bool> {
+    if system_proxy::is_enabled() {
+        system_proxy::disable()?;
+        return Ok(false);
+    }
+
+    let (host, port) = if let Some(hp) = local_proxy::active_host_port() {
+        hp
+    } else if let Some(origin) = preferred_origin
+        && let Ok(parsed) = url::Url::parse(origin)
+        && let Some(h) = parsed.host_str()
+        && let Some(p) = parsed.port_or_known_default()
+    {
+        (h.to_owned(), p)
+    } else {
+        let cfg = profiles::load_config();
+        let _ = local_proxy::start_local_proxy(&cfg.local_proxy)?;
+        local_proxy::active_host_port().ok_or_else(|| anyhow::anyhow!("无法确定代理监听地址"))?
+    };
+
+    system_proxy::enable(&host, port)?;
+    Ok(true)
+}
+
+pub fn request_quit(cx: &mut App) {
+    if cx.has_global::<AppShellGlobal>() {
+        cx.global_mut::<AppShellGlobal>().quitting = true;
+    }
+    let _ = system_proxy::disable();
+    local_proxy::stop_local_proxy();
+    cx.quit();
+}
+
+pub fn handle_tray_action(action: TrayAction, cx: &mut App) {
+    match action {
+        TrayAction::ShowWindow => {
+            show_main_window(cx);
+        }
+        TrayAction::OpenSettings => {
+            show_and_open_settings(cx);
+        }
+        TrayAction::ToggleCapture => {
+            // If window is alive, toggle through UI entity; otherwise directly patch embedded handle.
+            if let Some((win, app)) = cx.try_global::<AppShellGlobal>().and_then(|s| {
+                let win = s.main_window?;
+                let app = s.app_entity.as_ref()?.upgrade()?;
+                Some((win, app))
+            }) {
+                let _ = win.update(cx, |_, window, cx| {
+                    app.update(cx, |this, cx| {
+                        this.toggle_capture_from_shell(window, cx);
+                    });
+                });
+            } else if let Some(handle) = local_proxy::active_handle() {
+                let cur = handle.settings();
+                if !cur.capture_cli_managed {
+                    let next = !cur.capture_enabled;
+                    cx.spawn(async move |cx| {
+                        let _ = crate::runtime::spawn(async move {
+                            let _ = handle
+                                .patch_settings(MitmSettingsPatch {
+                                    capture_enabled: Some(next),
+                                    max_records: None,
+                                    body_limit_bytes: None,
+                                })
+                                .await;
+                        })
+                        .await;
+                        cx.update(|cx| sync_tray(cx));
+                    })
+                    .detach();
+                }
+            }
+            sync_tray(cx);
+        }
+        TrayAction::ToggleSystemProxy => {
+            let preferred = cx
+                .try_global::<AppShellGlobal>()
+                .map(|g| g.mirror.origin.clone())
+                .filter(|s| !s.is_empty());
+            let result = toggle_system_proxy(preferred.as_deref());
+            if let Some((win, app)) = cx.try_global::<AppShellGlobal>().and_then(|s| {
+                let win = s.main_window?;
+                let app = s.app_entity.as_ref()?.upgrade()?;
+                Some((win, app))
+            }) {
+                let _ = win.update(cx, |_, window, cx| {
+                    app.update(cx, |this, cx| {
+                        this.notify_system_proxy_result(result, window, cx);
+                    });
+                });
+            }
+            sync_tray(cx);
+        }
+        TrayAction::ToggleLocalProxy => {
+            let running = local_proxy::status().running;
+            let cfg = profiles::load_config();
+            let result = if running {
+                local_proxy::stop_local_proxy();
+                Ok(None)
+            } else {
+                local_proxy::start_local_proxy(&cfg.local_proxy).map(Some)
+            };
+            if let Some((win, app)) = cx.try_global::<AppShellGlobal>().and_then(|s| {
+                let win = s.main_window?;
+                let app = s.app_entity.as_ref()?.upgrade()?;
+                Some((win, app))
+            }) {
+                let _ = win.update(cx, |_, window, cx| {
+                    app.update(cx, |this, cx| {
+                        this.notify_local_proxy_toggle(result, window, cx);
+                    });
+                });
+            }
+            sync_tray(cx);
+        }
+        TrayAction::ToggleAutostart => {
+            let next = !native_os::is_autostart_enabled();
+            let _ = native_os::set_autostart(next);
+            sync_tray(cx);
+        }
+        TrayAction::Quit => {
+            request_quit(cx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_keybindings_are_valid_and_include_core_shortcuts() {
+        let bindings = default_keybindings();
+        assert!(bindings.len() >= 10, "expected desktop shortcut bindings to be populated");
+        let keys: Vec<String> = bindings
+            .iter()
+            .map(|b| b.keystrokes().iter().map(|k| k.key()).collect::<Vec<_>>().join(" "))
+            .collect();
+        for expected in ["q", "w", ",", "r", "f", "k"] {
+            assert!(keys.iter().any(|k| k == expected), "missing expected shortcut key '{expected}' in {keys:?}");
+        }
+    }
+}
