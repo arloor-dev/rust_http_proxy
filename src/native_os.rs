@@ -24,19 +24,7 @@ pub fn is_autostart_enabled() -> bool {
 
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new("reg")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args([
-                "query",
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                "/v",
-                "RustHttpProxyMitmDesktop",
-            ])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+        windows::read_run_command().is_some()
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -61,27 +49,11 @@ pub fn set_autostart(enabled: bool) -> Result<()> {
 
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-        const VALUE_NAME: &str = "RustHttpProxyMitmDesktop";
         if !enabled {
-            let _ = std::process::Command::new("reg")
-                .creation_flags(CREATE_NO_WINDOW)
-                .args(["delete", RUN_KEY, "/v", VALUE_NAME, "/f"])
-                .output();
-            return Ok(());
+            return windows::delete_run_command();
         }
         let exe = std::env::current_exe().map_err(|e| anyhow::anyhow!("无法获取当前程序路径: {e}"))?;
-        let cmd_val = format!("\"{}\" --background", exe.display());
-        let out = std::process::Command::new("reg")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["add", RUN_KEY, "/v", VALUE_NAME, "/t", "REG_SZ", "/d", &cmd_val, "/f"])
-            .output()?;
-        if !out.status.success() {
-            return Err(anyhow::anyhow!("写入开机自启注册表失败: {}", String::from_utf8_lossy(&out.stderr).trim()));
-        }
-        Ok(())
+        windows::write_run_command(&windows::run_command_for(&exe))
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -112,23 +84,14 @@ pub fn sync_autostart_path_if_enabled() -> Result<bool> {
 
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-        const VALUE_NAME: &str = "RustHttpProxyMitmDesktop";
-        let out = std::process::Command::new("reg")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["query", RUN_KEY, "/v", VALUE_NAME])
-            .output()?;
-        if !out.status.success() {
+        let Some(current) = windows::read_run_command() else {
+            return Ok(false);
+        };
+        let expected = windows::run_command_for(&exe);
+        if current.eq_ignore_ascii_case(&expected) {
             return Ok(false);
         }
-        let expected = format!("\"{}\" --background", exe.display());
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        if stdout.contains(&expected) {
-            return Ok(false);
-        }
-        set_autostart(true)?;
+        windows::write_run_command(&expected)?;
         Ok(true)
     }
 
@@ -253,26 +216,196 @@ pub fn trust_ca_certificate(cert_path: &Path) -> Result<String> {
 
     #[cfg(target_os = "windows")]
     {
-        let output = std::process::Command::new("certutil")
-            .args(["-user", "-addstore", "Root", &cert_path.display().to_string()])
-            .output()?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            return Err(anyhow::anyhow!(
-                "安装信任 CA 未完成: {}",
-                if stderr.is_empty() {
-                    output.status.to_string()
-                } else {
-                    stderr
-                }
-            ));
-        }
-        Ok("已将 MITM CA 安装至当前用户的「受信任的根证书颁发机构」".to_owned())
+        let pem = std::fs::read_to_string(cert_path)
+            .map_err(|e| anyhow::anyhow!("读取 CA 证书失败 {}: {e}", cert_path.display()))?;
+        let der = pem_to_der(&pem)?;
+        windows::trust_root_certificate(&der)
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         Err(anyhow::anyhow!("请手动信任证书文件：{}", cert_path.display()))
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn pem_to_der(pem: &str) -> Result<Vec<u8>> {
+    use base64::Engine as _;
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let start = pem
+        .find(BEGIN)
+        .ok_or_else(|| anyhow::anyhow!("CA 证书不是 PEM 格式（缺少 {BEGIN}）"))?
+        + BEGIN.len();
+    let end = pem[start..]
+        .find(END)
+        .ok_or_else(|| anyhow::anyhow!("CA 证书 PEM 不完整（缺少 {END}）"))?
+        + start;
+    let body: String = pem[start..end].chars().filter(|c| !c.is_whitespace()).collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(body)
+        .map_err(|e| anyhow::anyhow!("CA 证书 PEM 解码失败: {e}"))
+}
+
+#[cfg(target_os = "windows")]
+mod windows {
+    use std::path::Path;
+
+    use anyhow::{Result, anyhow};
+    use windows_sys::Win32::Foundation::{ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, GetLastError};
+    use windows_sys::Win32::Security::Cryptography::{
+        CALG_SHA1, CERT_FIND_SHA1_HASH, CERT_STORE_ADD_NEW, CERT_STORE_PROV_SYSTEM_W, CERT_SYSTEM_STORE_CURRENT_USER,
+        CRYPT_INTEGER_BLOB, CertAddEncodedCertificateToStore, CertCloseStore, CertFindCertificateInStore,
+        CertFreeCertificateContext, CertOpenStore, CryptHashCertificate, PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
+    };
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+    };
+
+    const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const RUN_VALUE: &str = "RustHttpProxyMitmDesktop";
+    const CRYPT_E_EXISTS: u32 = 0x8009_2005;
+    const HRESULT_CANCELLED: u32 = 0x8007_0000 | ERROR_CANCELLED;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn run_command_for(exe: &Path) -> String {
+        format!("\"{}\" --background", exe.display())
+    }
+
+    pub fn read_run_command() -> Option<String> {
+        let key = wide(RUN_KEY);
+        let value = wide(RUN_VALUE);
+        let mut size = 0u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut size,
+            )
+        };
+        if status != ERROR_SUCCESS || size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..len]))
+    }
+
+    pub fn write_run_command(command: &str) -> Result<()> {
+        let key = wide(RUN_KEY);
+        let value = wide(RUN_VALUE);
+        let data = wide(command);
+        let status = unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                value.as_ptr(),
+                REG_SZ,
+                data.as_ptr().cast(),
+                (data.len() * 2) as u32,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(anyhow!("写入开机自启注册表失败 (错误码 {status})"));
+        }
+        Ok(())
+    }
+
+    pub fn delete_run_command() -> Result<()> {
+        let key = wide(RUN_KEY);
+        let value = wide(RUN_VALUE);
+        let status = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr()) };
+        if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
+            return Err(anyhow!("删除开机自启注册表项失败 (错误码 {status})"));
+        }
+        Ok(())
+    }
+
+    /// Add a DER certificate to CurrentUser\Root. Windows itself shows the security
+    /// confirmation dialog for root store changes, the same way macOS prompts for Keychain trust.
+    pub fn trust_root_certificate(der: &[u8]) -> Result<String> {
+        let encoding = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
+        let store_name = wide("Root");
+        let store = unsafe {
+            CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER, store_name.as_ptr().cast())
+        };
+        if store.is_null() {
+            return Err(anyhow!("打开当前用户根证书存储失败 (错误码 {})", unsafe { GetLastError() }));
+        }
+
+        let result = (|| {
+            let mut sha1 = [0u8; 20];
+            let mut sha1_len = sha1.len() as u32;
+            let hashed = unsafe {
+                CryptHashCertificate(0, CALG_SHA1, 0, der.as_ptr(), der.len() as u32, sha1.as_mut_ptr(), &mut sha1_len)
+            };
+            if hashed != 0 {
+                let blob = CRYPT_INTEGER_BLOB {
+                    cbData: sha1_len,
+                    pbData: sha1.as_mut_ptr(),
+                };
+                let existing = unsafe {
+                    CertFindCertificateInStore(
+                        store,
+                        encoding,
+                        0,
+                        CERT_FIND_SHA1_HASH,
+                        (&raw const blob).cast(),
+                        std::ptr::null(),
+                    )
+                };
+                if !existing.is_null() {
+                    unsafe { CertFreeCertificateContext(existing) };
+                    return Ok("MITM CA 已在当前用户的「受信任的根证书颁发机构」中，无需重复安装".to_owned());
+                }
+            }
+
+            let added = unsafe {
+                CertAddEncodedCertificateToStore(
+                    store,
+                    X509_ASN_ENCODING,
+                    der.as_ptr(),
+                    der.len() as u32,
+                    CERT_STORE_ADD_NEW,
+                    std::ptr::null_mut(),
+                )
+            };
+            if added == 0 {
+                let code = unsafe { GetLastError() };
+                return match code {
+                    CRYPT_E_EXISTS => Ok("MITM CA 已在当前用户的「受信任的根证书颁发机构」中".to_owned()),
+                    ERROR_CANCELLED | HRESULT_CANCELLED => {
+                        Err(anyhow!("已取消安装 MITM CA（系统安全警告中选择了「否」）"))
+                    }
+                    _ => Err(anyhow!("安装信任 CA 失败 (错误码 0x{code:08X})")),
+                };
+            }
+            Ok("已将 MITM CA 安装至当前用户的「受信任的根证书颁发机构」".to_owned())
+        })();
+
+        unsafe { CertCloseStore(store, 0) };
+        result
     }
 }
 
@@ -309,6 +442,20 @@ mod tests {
         assert!(!super::should_skip_autostart_sync(Path::new(
             "/Applications/MITM Desktop.app/Contents/MacOS/mitm-desktop"
         )));
+    }
+
+    #[test]
+    fn decodes_pem_certificate_body() {
+        let pem = "-----BEGIN CERTIFICATE-----\nAAEC\nAwQ=\n-----END CERTIFICATE-----\n";
+        assert_eq!(super::pem_to_der(pem).expect("decode pem"), vec![0, 1, 2, 3, 4]);
+        assert!(super::pem_to_der("not a pem").is_err());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_run_command_quotes_path_and_runs_in_background() {
+        let cmd = super::windows::run_command_for(Path::new(r"C:\Program Files\MITM Desktop\mitm-desktop.exe"));
+        assert_eq!(cmd, r#""C:\Program Files\MITM Desktop\mitm-desktop.exe" --background"#);
     }
 
     #[cfg(target_os = "macos")]

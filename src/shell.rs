@@ -3,9 +3,11 @@
 //! - Native application menus and keyboard shortcuts (Cmd+W hide, Cmd+Q quit, Cmd+, settings)
 //! - Bridging tray actions to the live GPUI window or directly to the in-process proxy when hidden
 
+#[cfg(target_os = "macos")]
+use gpui::ActivationPolicy;
 use gpui::{
-    ActivationPolicy, App, AppContext as _, Bounds, Global, KeyBinding, Menu, MenuItem, OsAction, Size, WeakEntity,
-    Window, WindowBounds, WindowHandle, WindowOptions, actions, px,
+    App, AppContext as _, Bounds, Global, KeyBinding, Menu, MenuItem, OsAction, Size, WeakEntity, Window, WindowBounds,
+    WindowHandle, WindowOptions, actions, px,
 };
 use gpui_component::Root;
 use rust_http_proxy::mitm_embedded::MitmSettingsPatch;

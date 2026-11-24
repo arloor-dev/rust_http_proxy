@@ -1,4 +1,4 @@
-//! Cross-platform OS system proxy controller (macOS `networksetup`, Windows registry + WinINet).
+//! Cross-platform OS system proxy controller (macOS `networksetup`, Windows WinINet per-connection options).
 //! Always snapshots existing proxy settings before enabling and restores them on disable/exit
 //! so stopping the proxy never leaves the OS with broken network settings.
 
@@ -55,10 +55,14 @@ pub fn enable(host: &str, port: u16) -> Result<()> {
 
     #[cfg(target_os = "windows")]
     {
-        let snapshot = windows::enable_proxy(connect_host, port)?;
+        let target_addr = format!("{connect_host}:{port}");
+        let snapshot = windows::enable_proxy(&target_addr)?;
+        if let Err(err) = windows::persist_snapshot(&target_addr, &snapshot) {
+            log::warn!("failed to persist system proxy snapshot: {err}");
+        }
         if let Ok(mut guard) = slot().lock() {
             *guard = Some(ActiveProxyState {
-                target_addr: format!("{connect_host}:{port}"),
+                target_addr,
                 win_snapshot: snapshot,
             });
         }
@@ -85,12 +89,28 @@ pub fn disable() -> Result<()> {
 
     #[cfg(target_os = "windows")]
     {
-        windows::restore_proxy(&state.win_snapshot)
+        windows::restore_proxy(&state.win_snapshot)?;
+        windows::clear_persisted_snapshot();
+        Ok(())
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = state;
+        Ok(())
+    }
+}
+
+/// Restore OS proxy settings left behind by a previous run that was killed before it could
+/// clean up (e.g. ended from Task Manager), so the machine is not stuck on a dead proxy.
+pub fn recover_stale_snapshot() -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::recover_stale_snapshot()
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
         Ok(())
     }
 }
@@ -248,95 +268,240 @@ mod macos {
     }
 }
 
+/// Windows: per-connection WinINet options (the same API the "Proxy settings" page uses), so the
+/// change is visible to WinINet/WinHTTP/Chromium immediately and PAC / auto-detect are handled.
 #[cfg(target_os = "windows")]
 mod windows {
-    use std::ffi::c_void;
-    use std::os::windows::process::CommandExt as _;
-    use std::process::Command;
+    use std::path::PathBuf;
 
     use anyhow::{Context, Result, anyhow};
+    use serde::{Deserialize, Serialize};
+    use windows_sys::Win32::Foundation::{GetLastError, GlobalFree};
+    use windows_sys::Win32::Networking::WinInet::{
+        INTERNET_OPTION_PER_CONNECTION_OPTION, INTERNET_OPTION_PROXY_SETTINGS_CHANGED, INTERNET_OPTION_REFRESH,
+        INTERNET_OPTION_SETTINGS_CHANGED, INTERNET_PER_CONN_AUTOCONFIG_URL, INTERNET_PER_CONN_FLAGS,
+        INTERNET_PER_CONN_FLAGS_UI, INTERNET_PER_CONN_OPTION_LISTW, INTERNET_PER_CONN_OPTIONW,
+        INTERNET_PER_CONN_PROXY_BYPASS, INTERNET_PER_CONN_PROXY_SERVER, InternetQueryOptionW, InternetSetOptionW,
+        PROXY_TYPE_DIRECT, PROXY_TYPE_PROXY,
+    };
 
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-    const INTERNET_OPTION_REFRESH: u32 = 37;
-    const INTERNET_OPTION_SETTINGS_CHANGED: u32 = 39;
+    /// Loopback and single-label intranet hosts never go through the MITM proxy.
+    const BYPASS_LIST: &str = "localhost;127.*;[::1];<local>";
+    const SNAPSHOT_FILE: &str = "system-proxy-snapshot.json";
 
-    #[link(name = "wininet")]
-    unsafe extern "system" {
-        fn InternetSetOptionW(
-            h_internet: *mut c_void, dw_option: u32, lp_buffer: *mut c_void, dw_buffer_length: u32,
-        ) -> i32;
-    }
-
-    #[derive(Clone, Debug)]
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub struct WinProxySnapshot {
-        enabled: bool,
-        server: Option<String>,
+        flags: u32,
+        server: String,
+        bypass: String,
+        autoconfig_url: String,
     }
 
-    fn reg_query(value: &str) -> Option<String> {
-        let out = Command::new("reg")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["query", REG_KEY, "/v", value])
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        for line in stdout.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with(value) {
-                let parts: Vec<&str> = trimmed.split_whitespace().collect();
-                if parts.len() >= 3 {
-                    return Some(parts[2..].join(" "));
-                }
-            }
-        }
-        None
+    #[derive(Serialize, Deserialize)]
+    struct PersistedSnapshot {
+        target_addr: String,
+        snapshot: WinProxySnapshot,
     }
 
-    fn reg_set(value: &str, kind: &str, data: &str) -> Result<()> {
-        let out = Command::new("reg")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["add", REG_KEY, "/v", value, "/t", kind, "/d", data, "/f"])
-            .output()
-            .context("调用 Windows reg.exe 失败")?;
-        if !out.status.success() {
-            return Err(anyhow!("设置系统代理注册表项 {value} 失败: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn option_list(options: &mut [INTERNET_PER_CONN_OPTIONW]) -> INTERNET_PER_CONN_OPTION_LISTW {
+        INTERNET_PER_CONN_OPTION_LISTW {
+            dwSize: size_of::<INTERNET_PER_CONN_OPTION_LISTW>() as u32,
+            // NULL selects the LAN connection used by Ethernet and Wi-Fi.
+            pszConnection: std::ptr::null_mut(),
+            dwOptionCount: options.len() as u32,
+            dwOptionError: 0,
+            pOptions: options.as_mut_ptr(),
+        }
+    }
+
+    /// Take ownership of a WinINet-allocated string (freed with `GlobalFree`).
+    unsafe fn take_wide(ptr: *mut u16) -> String {
+        if ptr.is_null() {
+            return String::new();
+        }
+        let mut len = 0;
+        while unsafe { *ptr.add(len) } != 0 {
+            len += 1;
+        }
+        let value = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr, len) });
+        unsafe { GlobalFree(ptr.cast()) };
+        value
+    }
+
+    fn query_with_flags_option(flags_option: u32) -> Result<WinProxySnapshot> {
+        let mut options: [INTERNET_PER_CONN_OPTIONW; 4] = Default::default();
+        options[0].dwOption = flags_option;
+        options[1].dwOption = INTERNET_PER_CONN_PROXY_SERVER;
+        options[2].dwOption = INTERNET_PER_CONN_PROXY_BYPASS;
+        options[3].dwOption = INTERNET_PER_CONN_AUTOCONFIG_URL;
+        let mut list = option_list(&mut options);
+        let mut size = size_of::<INTERNET_PER_CONN_OPTION_LISTW>() as u32;
+        let ok = unsafe {
+            InternetQueryOptionW(
+                std::ptr::null(),
+                INTERNET_OPTION_PER_CONNECTION_OPTION,
+                (&raw mut list).cast(),
+                &mut size,
+            )
+        };
+        if ok == 0 {
+            return Err(anyhow!("读取 Windows 系统代理设置失败 (错误码 {})", unsafe { GetLastError() }));
+        }
+        unsafe {
+            Ok(WinProxySnapshot {
+                flags: options[0].Value.dwValue,
+                server: take_wide(options[1].Value.pszValue),
+                bypass: take_wide(options[2].Value.pszValue),
+                autoconfig_url: take_wide(options[3].Value.pszValue),
+            })
+        }
+    }
+
+    fn query() -> Result<WinProxySnapshot> {
+        // FLAGS_UI reflects the "Automatically detect settings" toggle on Windows 7+.
+        query_with_flags_option(INTERNET_PER_CONN_FLAGS_UI)
+            .or_else(|_| query_with_flags_option(INTERNET_PER_CONN_FLAGS))
+    }
+
+    fn apply_with_flags_option(flags_option: u32, snap: &WinProxySnapshot) -> Result<()> {
+        let mut server = wide(&snap.server);
+        let mut bypass = wide(&snap.bypass);
+        let mut autoconfig = wide(&snap.autoconfig_url);
+        let mut options: [INTERNET_PER_CONN_OPTIONW; 4] = Default::default();
+        options[0].dwOption = flags_option;
+        options[0].Value.dwValue = snap.flags;
+        options[1].dwOption = INTERNET_PER_CONN_PROXY_SERVER;
+        options[1].Value.pszValue = server.as_mut_ptr();
+        options[2].dwOption = INTERNET_PER_CONN_PROXY_BYPASS;
+        options[2].Value.pszValue = bypass.as_mut_ptr();
+        options[3].dwOption = INTERNET_PER_CONN_AUTOCONFIG_URL;
+        options[3].Value.pszValue = autoconfig.as_mut_ptr();
+        let list = option_list(&mut options);
+        let ok = unsafe {
+            InternetSetOptionW(
+                std::ptr::null(),
+                INTERNET_OPTION_PER_CONNECTION_OPTION,
+                (&raw const list).cast(),
+                size_of::<INTERNET_PER_CONN_OPTION_LISTW>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(anyhow!("写入 Windows 系统代理设置失败 (错误码 {})", unsafe { GetLastError() }));
         }
         Ok(())
     }
 
-    fn notify_wininet() {
+    fn apply(snap: &WinProxySnapshot) -> Result<()> {
+        apply_with_flags_option(INTERNET_PER_CONN_FLAGS_UI, snap)
+            .or_else(|_| apply_with_flags_option(INTERNET_PER_CONN_FLAGS, snap))?;
         unsafe {
-            let _ = InternetSetOptionW(std::ptr::null_mut(), INTERNET_OPTION_SETTINGS_CHANGED, std::ptr::null_mut(), 0);
-            let _ = InternetSetOptionW(std::ptr::null_mut(), INTERNET_OPTION_REFRESH, std::ptr::null_mut(), 0);
+            InternetSetOptionW(std::ptr::null(), INTERNET_OPTION_PROXY_SETTINGS_CHANGED, std::ptr::null(), 0);
+            InternetSetOptionW(std::ptr::null(), INTERNET_OPTION_SETTINGS_CHANGED, std::ptr::null(), 0);
+            InternetSetOptionW(std::ptr::null(), INTERNET_OPTION_REFRESH, std::ptr::null(), 0);
+        }
+        Ok(())
+    }
+
+    fn proxy_target(target_addr: &str) -> WinProxySnapshot {
+        WinProxySnapshot {
+            // Manual proxy only: PAC and auto-detect would otherwise take precedence.
+            flags: PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY,
+            server: target_addr.to_owned(),
+            bypass: BYPASS_LIST.to_owned(),
+            autoconfig_url: String::new(),
         }
     }
 
-    pub fn enable_proxy(host: &str, port: u16) -> Result<WinProxySnapshot> {
-        let prev_enabled = reg_query("ProxyEnable")
-            .map(|v| v == "0x1" || v == "1")
-            .unwrap_or(false);
-        let prev_server = reg_query("ProxyServer");
+    fn points_to(current: &WinProxySnapshot, target_addr: &str) -> bool {
+        current.flags & PROXY_TYPE_PROXY != 0 && current.server.eq_ignore_ascii_case(target_addr)
+    }
 
-        reg_set("ProxyServer", "REG_SZ", &format!("{host}:{port}"))?;
-        reg_set("ProxyEnable", "REG_DWORD", "1")?;
-        notify_wininet();
-
-        Ok(WinProxySnapshot {
-            enabled: prev_enabled,
-            server: prev_server,
-        })
+    pub fn enable_proxy(target_addr: &str) -> Result<WinProxySnapshot> {
+        let previous = query()?;
+        apply(&proxy_target(target_addr))?;
+        Ok(previous)
     }
 
     pub fn restore_proxy(snap: &WinProxySnapshot) -> Result<()> {
-        if let Some(server) = &snap.server {
-            let _ = reg_set("ProxyServer", "REG_SZ", server);
+        apply(snap)
+    }
+
+    fn snapshot_path() -> PathBuf {
+        crate::profiles::app_data_dir().join(SNAPSHOT_FILE)
+    }
+
+    pub fn persist_snapshot(target_addr: &str, snapshot: &WinProxySnapshot) -> Result<()> {
+        let path = snapshot_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).with_context(|| format!("创建目录失败: {}", parent.display()))?;
         }
-        reg_set("ProxyEnable", "REG_DWORD", if snap.enabled { "1" } else { "0" })?;
-        notify_wininet();
+        let json = serde_json::to_string_pretty(&PersistedSnapshot {
+            target_addr: target_addr.to_owned(),
+            snapshot: snapshot.clone(),
+        })?;
+        std::fs::write(&path, json).with_context(|| format!("写入系统代理快照失败: {}", path.display()))
+    }
+
+    pub fn clear_persisted_snapshot() {
+        let _ = std::fs::remove_file(snapshot_path());
+    }
+
+    pub fn recover_stale_snapshot() -> Result<()> {
+        let path = snapshot_path();
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return Ok(());
+        };
+        let persisted: Option<PersistedSnapshot> = serde_json::from_str(&raw).ok();
+        // Only roll back if the OS still points at our proxy; the user may have changed it since.
+        if let Some(persisted) = persisted
+            && points_to(&query()?, &persisted.target_addr)
+        {
+            apply(&persisted.snapshot)?;
+        }
+        clear_persisted_snapshot();
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn proxy_target_disables_pac_and_auto_detect() {
+            let target = proxy_target("127.0.0.1:7788");
+            assert_eq!(target.flags, PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY);
+            assert!(target.autoconfig_url.is_empty());
+            assert!(points_to(&target, "127.0.0.1:7788"));
+            assert!(!points_to(&target, "127.0.0.1:7789"));
+        }
+
+        #[test]
+        fn detects_user_changed_proxy() {
+            let mut current = proxy_target("127.0.0.1:7788");
+            current.flags = PROXY_TYPE_DIRECT;
+            assert!(!points_to(&current, "127.0.0.1:7788"));
+        }
+
+        #[test]
+        fn persisted_snapshot_round_trips() {
+            let snap = WinProxySnapshot {
+                flags: 9,
+                server: "corp:8080".to_owned(),
+                bypass: "<local>".to_owned(),
+                autoconfig_url: "http://wpad/proxy.pac".to_owned(),
+            };
+            let json = serde_json::to_string(&PersistedSnapshot {
+                target_addr: "127.0.0.1:7788".to_owned(),
+                snapshot: snap.clone(),
+            })
+            .unwrap();
+            let back: PersistedSnapshot = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.snapshot, snap);
+            assert_eq!(back.target_addr, "127.0.0.1:7788");
+        }
     }
 }

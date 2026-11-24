@@ -693,10 +693,11 @@ impl ConnectionModalView {
                             .child(form_row("服务地址 (Origin)", Input::new(&self.origin_input).small()))
                             .child(form_row("用户名", Input::new(&self.user_input).small()))
                             .child(form_row(
-                                if self.config.use_system_keychain {
-                                    "密码（系统钥匙串）"
-                                } else {
-                                    "密码（本地 0600 凭据文件）"
+                                match (self.config.use_system_keychain, cfg!(target_os = "windows")) {
+                                    (true, true) => "密码（Windows 凭据管理器）",
+                                    (true, false) => "密码（系统钥匙串）",
+                                    (false, true) => "密码（本地凭据文件）",
+                                    (false, false) => "密码（本地 0600 凭据文件）",
                                 },
                                 Input::new(&self.pass_input).small().mask_toggle(),
                             ))
@@ -729,8 +730,16 @@ impl ConnectionModalView {
                             )
                             .child(pref_switch_row(
                                 "pref-use-keychain",
-                                "使用系统钥匙串保存远程密码",
-                                "关闭时保存在本机 0600 仅当前用户可读文件（重新编译未签名版不弹 macOS 钥匙串授权）",
+                                if cfg!(target_os = "windows") {
+                                    "使用 Windows 凭据管理器保存远程密码"
+                                } else {
+                                    "使用系统钥匙串保存远程密码"
+                                },
+                                if cfg!(target_os = "windows") {
+                                    "关闭时保存在当前用户 AppData 下的本地凭据文件"
+                                } else {
+                                    "关闭时保存在本机 0600 仅当前用户可读文件（重新编译未签名版不弹 macOS 钥匙串授权）"
+                                },
                                 self.config.use_system_keychain,
                                 muted,
                                 cx.listener(|this, checked, window, cx| {
@@ -991,7 +1000,11 @@ impl ConnectionModalView {
                             ))
                             .child(pref_switch_row(
                                 "pref-close-tray",
-                                "关闭窗口时驻留菜单栏 / 系统托盘",
+                                if cfg!(target_os = "windows") {
+                                    "关闭窗口时驻留系统托盘"
+                                } else {
+                                    "关闭窗口时驻留菜单栏 / 系统托盘"
+                                },
                                 "点击窗口关闭按钮不退出程序，代理持续在后台运行",
                                 self.config.close_to_tray,
                                 muted,
@@ -1000,20 +1013,26 @@ impl ConnectionModalView {
                                     this.save_desktop_prefs(cx);
                                 }),
                             ))
-                            .child(pref_switch_row(
-                                "pref-hide-dock",
-                                "隐藏窗口时隐藏 Dock 图标（macOS）",
-                                "仅保留顶部菜单栏图标，点击图标可随时重新唤起主窗口",
-                                self.config.hide_dock_when_closed,
-                                muted,
-                                cx.listener(|this, checked, _, cx| {
-                                    this.config.hide_dock_when_closed = *checked;
-                                    this.save_desktop_prefs(cx);
-                                }),
-                            ))
+                            .children(cfg!(target_os = "macos").then(|| {
+                                pref_switch_row(
+                                    "pref-hide-dock",
+                                    "隐藏窗口时隐藏 Dock 图标（macOS）",
+                                    "仅保留顶部菜单栏图标，点击图标可随时重新唤起主窗口",
+                                    self.config.hide_dock_when_closed,
+                                    muted,
+                                    cx.listener(|this, checked, _, cx| {
+                                        this.config.hide_dock_when_closed = *checked;
+                                        this.save_desktop_prefs(cx);
+                                    }),
+                                )
+                            }))
                             .child(pref_switch_row(
                                 "pref-login-autostart",
-                                "登录系统时自动启动（静默驻留菜单栏）",
+                                if cfg!(target_os = "windows") {
+                                    "登录系统时自动启动（静默驻留系统托盘）"
+                                } else {
+                                    "登录系统时自动启动（静默驻留菜单栏）"
+                                },
                                 "macOS 写入用户级 LaunchAgent，Windows 写入当前用户 Run 注册表",
                                 native_os::is_autostart_enabled(),
                                 muted,
