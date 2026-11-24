@@ -1,11 +1,12 @@
 use std::collections::HashSet;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
     AppContext as _, Context, Entity, FocusHandle, Focusable, ImageSource, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, Rems, Render, RenderImage, ScrollEvent, SharedString,
+    KeyDownEvent, ParentElement as _, Pixels, Rems, Render, RenderImage, ScrollEvent, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, UniformListScrollHandle, Window, div, img,
     prelude::FluentBuilder as _, px, uniform_list,
 };
@@ -59,6 +60,26 @@ const COL_METHOD: Rems = rpx(58.);
 const COL_STATUS: Rems = rpx(48.);
 const COL_DURATION: Rems = rpx(58.);
 const COL_CAPTURE: Rems = rpx(54.);
+
+const SIDEBAR_MIN_WIDTH: Pixels = px(190.);
+const RECORDS_MIN_WIDTH: Pixels = px(360.);
+const DETAIL_MIN_WIDTH: Rems = rpx(480.);
+const DETAIL_MAX_WIDTH: Rems = rpx(720.);
+const DETAIL_MIN_WIDTH_FLOOR: Pixels = px(340.);
+
+/// Width range of the detail panel, measured in the detail area's scaled rems so it fits the same
+/// amount of text at any font size. The minimum yields on small windows so the sidebar and the
+/// records list keep their own minimums.
+fn detail_width_range(window: &Window, font_factor: f32) -> Range<Pixels> {
+    let rem_size = window.rem_size() * font_factor;
+    let room = window.viewport_size().width - SIDEBAR_MIN_WIDTH - RECORDS_MIN_WIDTH;
+    let min = DETAIL_MIN_WIDTH
+        .to_pixels(rem_size)
+        .min(room)
+        .max(DETAIL_MIN_WIDTH_FLOOR);
+    let max = DETAIL_MAX_WIDTH.to_pixels(rem_size).max(min);
+    min..max
+}
 
 struct LightboxState {
     image: Arc<RenderImage>,
@@ -1535,22 +1556,26 @@ impl Render for MitmDesktopApp {
                 div().flex_1().overflow_hidden().child(
                     h_resizable("mitm-workspace")
                         .child(
-                            resizable_panel().size(px(260.)).size_range(px(190.)..px(460.)).child(
-                                scaled(font_scales.factor(FontArea::Sidebar))
-                                    .size_full()
-                                    .child(self.render_sidebar(cx)),
-                            ),
+                            resizable_panel()
+                                .size(px(260.))
+                                .size_range(SIDEBAR_MIN_WIDTH..px(460.))
+                                .child(
+                                    scaled(font_scales.factor(FontArea::Sidebar))
+                                        .size_full()
+                                        .child(self.render_sidebar(cx)),
+                                ),
                         )
                         .child(
-                            resizable_panel().size_range(px(360.)..px(2400.)).child(
+                            resizable_panel().size_range(RECORDS_MIN_WIDTH..px(2400.)).child(
                                 scaled(font_scales.factor(FontArea::Records))
                                     .size_full()
                                     .child(self.render_records_panel(cx)),
                             ),
                         )
                         .when(self.show_detail, |group| {
+                            let width = detail_width_range(window, font_scales.factor(FontArea::Detail));
                             group.child(
-                                resizable_panel().size(px(520.)).size_range(px(340.)..px(900.)).child(
+                                resizable_panel().size(width.start).size_range(width).child(
                                     scaled(font_scales.factor(FontArea::Detail))
                                         .size_full()
                                         .child(self.detail_view.clone()),
