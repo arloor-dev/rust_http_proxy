@@ -321,8 +321,12 @@ pub fn show_main_window(cx: &mut App) {
     }
 
     let bounds = Bounds::centered(None, Size::new(px(1420.), px(880.)), cx);
+    #[cfg(target_os = "windows")]
+    let window_bounds = WindowBounds::Maximized(bounds);
+    #[cfg(not(target_os = "windows"))]
+    let window_bounds = WindowBounds::Windowed(bounds);
     let window_options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_bounds: Some(window_bounds),
         ..Default::default()
     };
 
