@@ -24,6 +24,7 @@ actions!(
         HideApp,
         HideToTray,
         MinimizeWindow,
+        ToggleFullscreen,
         OpenSettings,
         ShowMainWindow,
         RefreshView,
@@ -43,6 +44,7 @@ fn default_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-h", HideApp, None),
         KeyBinding::new("cmd-w", HideToTray, None),
         KeyBinding::new("cmd-m", MinimizeWindow, None),
+        KeyBinding::new("ctrl-cmd-f", ToggleFullscreen, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-r", RefreshView, None),
         KeyBinding::new("f5", RefreshView, None),
@@ -60,6 +62,7 @@ fn default_keybindings() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("ctrl-q", QuitApp, None),
         KeyBinding::new("ctrl-w", HideToTray, None),
+        KeyBinding::new("f11", ToggleFullscreen, None),
         KeyBinding::new("ctrl-,", OpenSettings, None),
         KeyBinding::new("ctrl-r", RefreshView, None),
         KeyBinding::new("f5", RefreshView, None),
@@ -124,7 +127,18 @@ pub fn install_native_menus(cx: &mut App) {
         cx.defer(|cx| {
             if let Some(handle) = cx.try_global::<AppShellGlobal>().and_then(|s| s.main_window) {
                 let _ = handle.update(cx, |_, window, _| {
-                    window.minimize_window();
+                    if !window.is_fullscreen() {
+                        window.minimize_window();
+                    }
+                });
+            }
+        });
+    });
+    cx.on_action(|_: &ToggleFullscreen, cx| {
+        cx.defer(|cx| {
+            if let Some(handle) = cx.try_global::<AppShellGlobal>().and_then(|s| s.main_window) {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.toggle_fullscreen();
                 });
             }
         });
@@ -202,6 +216,7 @@ pub fn install_native_menus(cx: &mut App) {
         Menu::new("窗口").items([
             #[cfg(target_os = "macos")]
             MenuItem::action("最小化", MinimizeWindow),
+            MenuItem::action("进入/退出全屏", ToggleFullscreen),
             MenuItem::action("关闭窗口到菜单栏", HideToTray),
             MenuItem::separator(),
             MenuItem::action("打开主窗口", ShowMainWindow),
@@ -345,7 +360,23 @@ fn handle_close_window_shortcut(cx: &mut App) {
 
     #[cfg(target_os = "macos")]
     {
-        hide_to_tray_macos(cx);
+        let handle = cx.try_global::<AppShellGlobal>().and_then(|s| s.main_window);
+        let is_fullscreen = handle
+            .and_then(|h| {
+                h.update(cx, |_, window, _| window.is_fullscreen() || window.is_simple_fullscreen())
+                    .ok()
+            })
+            .unwrap_or(false);
+
+        if is_fullscreen {
+            // AppKit cannot hide a native full-screen window via `[NSApp hide:]` and switching
+            // activation policy while a full-screen Space is active glitches the Space transition.
+            // Close the window cleanly so macOS exits the full-screen Space, keeping the in-process
+            // proxy and menu bar icon running via `QuitMode::Explicit`.
+            close_fullscreen_window_to_tray_macos(handle, cx);
+        } else {
+            hide_to_tray_macos(cx);
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -372,17 +403,64 @@ fn hide_to_tray_macos(cx: &mut App) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn schedule_hide_dock_after_fullscreen_close(cx: &mut App) {
+    if !profiles::load_config().hide_dock_when_closed {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        let _ = crate::runtime::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+        })
+        .await;
+        cx.update(|cx| {
+            let still_closed = cx
+                .try_global::<AppShellGlobal>()
+                .is_some_and(|s| s.main_window.is_none() && !s.quitting);
+            if still_closed {
+                cx.set_activation_policy(ActivationPolicy::Accessory);
+            }
+        });
+    })
+    .detach();
+}
+
+#[cfg(target_os = "macos")]
+fn close_fullscreen_window_to_tray_macos(handle: Option<WindowHandle<Root>>, cx: &mut App) {
+    if cx.has_global::<AppShellGlobal>() {
+        let shell = cx.global_mut::<AppShellGlobal>();
+        shell.main_window = None;
+        shell.app_entity = None;
+    }
+    if let Some(handle) = handle {
+        let _ = handle.update(cx, |_, window, _| {
+            window.remove_window();
+        });
+    }
+    schedule_hide_dock_after_fullscreen_close(cx);
+}
+
 /// Hide the window to menu bar / tray. Returns `true` if the OS should destroy the window
-/// (Windows/Linux), or `false` if we kept it alive while hidden (macOS).
-pub fn hide_to_tray(_window: &mut Window, cx: &mut App) -> bool {
+/// (Windows/Linux, or macOS native full-screen), or `false` if we kept it alive while hidden (macOS windowed).
+pub fn hide_to_tray(window: &mut Window, cx: &mut App) -> bool {
     #[cfg(target_os = "macos")]
     {
+        if window.is_fullscreen() || window.is_simple_fullscreen() {
+            if cx.has_global::<AppShellGlobal>() {
+                let shell = cx.global_mut::<AppShellGlobal>();
+                shell.main_window = None;
+                shell.app_entity = None;
+            }
+            schedule_hide_dock_after_fullscreen_close(cx);
+            return true;
+        }
         hide_to_tray_macos(cx);
         false
     }
 
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = window;
         if cx.has_global::<AppShellGlobal>() {
             let shell = cx.global_mut::<AppShellGlobal>();
             shell.main_window = None;

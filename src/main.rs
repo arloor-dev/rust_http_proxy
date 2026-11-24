@@ -16,7 +16,7 @@ mod tray;
 mod ui;
 mod url_groups;
 
-use gpui::{ActivationPolicy, App};
+use gpui::{ActivationPolicy, App, QuitMode};
 use gpui_kit_assets::Assets;
 
 use crate::shell::AppShellGlobal;
@@ -37,7 +37,9 @@ fn main() {
         let _ = system_proxy::enable(&host, port);
     }
 
-    let app = gpui_platform::application().with_assets(Assets);
+    let app = gpui_platform::application()
+        .with_assets(Assets)
+        .with_quit_mode(QuitMode::Explicit);
     app.on_reopen(|cx| {
         shell::show_main_window(cx);
     });
