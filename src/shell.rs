@@ -274,7 +274,6 @@ pub fn build_tray_snapshot(cx: &App) -> TraySnapshot {
         capture_enabled,
         capture_locked,
         system_proxy_state: sys_state,
-        local_proxy_running: lp.running,
         autostart_enabled: autostart,
     }
 }
@@ -662,28 +661,6 @@ pub fn handle_tray_action(action: TrayAction, cx: &mut App) {
                     });
                 }
             }
-            sync_tray(cx);
-        }
-        TrayAction::ToggleLocalProxy => {
-            let running = local_proxy::status().running;
-            let cfg = profiles::load_config();
-            let result = if running {
-                local_proxy::stop_local_proxy();
-                Ok(None)
-            } else {
-                local_proxy::start_local_proxy(&cfg.local_proxy).map(|conn| {
-                    if cfg.system_proxy_enabled
-                        && let Some((host, port)) = local_proxy::active_host_port()
-                    {
-                        let _ = system_proxy::enable(&host, port);
-                    }
-                    Some(conn)
-                })
-            };
-            notify_open_app(cx, move |this, window, cx| {
-                this.notify_local_proxy_toggle(result, window, cx);
-                this.refresh_preferences_from_shell(cx);
-            });
             sync_tray(cx);
         }
         TrayAction::ToggleAutostart => {

@@ -216,7 +216,7 @@ impl Render for PreferencesView {
         let sys_proxy_state = shell::system_proxy_state(&self.config);
         let sys_proxy_hint = match sys_proxy_state {
             system_proxy::SystemProxyState::Active => format!(
-                "当前已生效（{}）；停止内置代理或退出应用时自动还原，下次启动内置代理时自动重新接管",
+                "当前已生效（{}）；退出应用时自动还原原配置，下次启动时自动重新接管",
                 system_proxy::active_target().unwrap_or_default()
             ),
             system_proxy::SystemProxyState::Inactive => {
@@ -224,11 +224,11 @@ impl Render for PreferencesView {
                     "已开启但当前未生效（系统代理已被其他程序修改）；可在菜单栏点击「− 接管系统代理」重新接管"
                         .to_owned()
                 } else {
-                    "已开启但当前未生效（内置代理未启动）；启动内置代理后将自动接管".to_owned()
+                    "已开启但当前未生效（内置代理未启动）；重启内置代理后将自动接管".to_owned()
                 }
             }
             system_proxy::SystemProxyState::Off => {
-                "开启后在内置代理运行时自动接管，停止内置代理或退出应用时自动还原原配置，避免断网".to_owned()
+                "开启后自动接管系统代理，退出应用时自动还原原配置，避免断网".to_owned()
             }
         };
 

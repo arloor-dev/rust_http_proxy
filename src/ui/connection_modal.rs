@@ -751,46 +751,6 @@ impl ConnectionModalView {
         Some(cfg)
     }
 
-    fn save_local(&mut self, cx: &mut Context<Self>) {
-        let Some(cfg) = self.save_local_config(cx) else {
-            return;
-        };
-        self.error = None;
-        self.notice = Some((
-            NoticeTone::Success,
-            if needs_restart(&cfg) {
-                "已保存，重启内置代理后生效".to_owned()
-            } else {
-                "已保存".to_owned()
-            },
-        ));
-        cx.notify();
-    }
-
-    fn start_local(&mut self, cx: &mut Context<Self>) {
-        self.config.use_local_proxy = true;
-        let Some(cfg) = self.save_local_config(cx) else {
-            return;
-        };
-        match local_proxy::start_local_proxy(&cfg) {
-            Ok(conn) => {
-                if self.config.system_proxy_enabled
-                    && let Some((host, port)) = local_proxy::active_host_port()
-                {
-                    let _ = crate::system_proxy::enable(&host, port);
-                }
-                cx.emit(ConnectionModalEvent::LocalProxyChanged);
-                cx.emit(ConnectionModalEvent::Connect(conn));
-                cx.emit(ConnectionModalEvent::Close);
-            }
-            Err(err) => {
-                self.notice = None;
-                self.error = Some(err.to_string());
-                cx.notify();
-            }
-        }
-    }
-
     fn restart_local(&mut self, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
@@ -814,7 +774,7 @@ impl ConnectionModalView {
                         this.notice =
                             Some((NoticeTone::Success, format!("内置代理已按新配置重启，监听 {}", conn.origin)));
                         cx.emit(ConnectionModalEvent::LocalProxyChanged);
-                        if this.connected_embedded {
+                        if this.connected_embedded || this.config.use_local_proxy {
                             cx.emit(ConnectionModalEvent::Connect(conn));
                         }
                     }
@@ -828,14 +788,6 @@ impl ConnectionModalView {
             });
         })
         .detach();
-    }
-
-    fn stop_local(&mut self, cx: &mut Context<Self>) {
-        local_proxy::stop_local_proxy();
-        self.error = None;
-        self.notice = Some((NoticeTone::Success, "已停止内置代理（如接管了系统代理，已自动还原）".to_owned()));
-        cx.emit(ConnectionModalEvent::LocalProxyChanged);
-        cx.notify();
     }
 
     fn switch_to_local(&mut self, cx: &mut Context<Self>) {
@@ -1177,29 +1129,15 @@ impl ConnectionModalView {
                             .child("在本应用进程内运行 rust_http_proxy，主窗口直接管理，无需账号密码"),
                     ),
             )
-            .when(status.running, |d| {
+            .when(status.running && !self.connected_embedded, |d| {
                 d.child(
-                    div()
-                        .flex()
-                        .flex_shrink_0()
-                        .gap(px(6.))
-                        .when(!self.connected_embedded, |d| {
-                            d.child(
-                                Button::new("switch-lp")
-                                    .small()
-                                    .primary()
-                                    .label("切换到内置代理")
-                                    .on_click(cx.listener(|this, _, _, cx| this.switch_to_local(cx))),
-                            )
-                        })
-                        .child(
-                            Button::new("stop-lp")
-                                .small()
-                                .danger()
-                                .ghost()
-                                .label("停止")
-                                .on_click(cx.listener(|this, _, _, cx| this.stop_local(cx))),
-                        ),
+                    div().flex().flex_shrink_0().gap(px(6.)).child(
+                        Button::new("switch-lp")
+                            .small()
+                            .primary()
+                            .label("切换到内置代理")
+                            .on_click(cx.listener(|this, _, _, cx| this.switch_to_local(cx))),
+                    ),
                 )
             });
 
@@ -1389,32 +1327,15 @@ impl ConnectionModalView {
                     .when(status.running && restart_needed, |d| d.child("配置已修改，重启后生效")),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .gap(px(8.))
-                    .child(
-                        Button::new("save-lp")
-                            .small()
-                            .outline()
-                            .label("保存")
-                            .on_click(cx.listener(|this, _, _, cx| this.save_local(cx))),
-                    )
-                    .child(if status.running {
-                        Button::new("restart-lp")
-                            .small()
-                            .primary()
-                            .loading(self.busy == Some(BusyAction::RestartLocal))
-                            .disabled(self.busy.is_some())
-                            .label("保存并重启")
-                            .on_click(cx.listener(|this, _, _, cx| this.restart_local(cx)))
-                    } else {
-                        Button::new("start-lp")
-                            .small()
-                            .primary()
-                            .label("保存并启动")
-                            .on_click(cx.listener(|this, _, _, cx| this.start_local(cx)))
-                    }),
+                div().flex().flex_none().gap(px(8.)).child(
+                    Button::new("restart-lp")
+                        .small()
+                        .primary()
+                        .loading(self.busy == Some(BusyAction::RestartLocal))
+                        .disabled(self.busy.is_some())
+                        .label("保存并重启")
+                        .on_click(cx.listener(|this, _, _, cx| this.restart_local(cx))),
+                ),
             );
 
         div().flex_1().min_w_0().flex().flex_col().child(content).child(footer)

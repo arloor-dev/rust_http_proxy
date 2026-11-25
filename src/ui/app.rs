@@ -486,27 +486,6 @@ impl MitmDesktopApp {
         self.sync_tray(cx);
     }
 
-    pub fn notify_local_proxy_toggle(
-        &mut self, result: anyhow::Result<Option<ActiveConnection>>, window: &mut Window, cx: &mut Context<Self>,
-    ) {
-        match result {
-            Ok(Some(conn)) => {
-                self.connect(conn, window, cx);
-                self.show_toast("内置代理已启动".to_owned(), cx);
-            }
-            Ok(None) => {
-                self.live = false;
-                self.show_toast("已停止内置代理".to_owned(), cx);
-                cx.notify();
-            }
-            Err(err) => {
-                self.error = Some(err.to_string());
-                cx.notify();
-            }
-        }
-        self.sync_tray(cx);
-    }
-
     fn start_periodic_meta_poll(&self, window: &mut Window, cx: &mut Context<Self>) {
         let window_handle = window.window_handle();
         cx.spawn(async move |this, cx| {

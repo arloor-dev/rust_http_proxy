@@ -16,7 +16,6 @@ pub enum TrayAction {
     OpenStubRules,
     ToggleCapture,
     ToggleSystemProxy,
-    ToggleLocalProxy,
     OpenConnections,
     OpenPreferences,
     ToggleAutostart,
@@ -29,7 +28,6 @@ pub struct TraySnapshot {
     pub capture_enabled: bool,
     pub capture_locked: bool,
     pub system_proxy_state: SystemProxyState,
-    pub local_proxy_running: bool,
     pub autostart_enabled: bool,
 }
 
@@ -42,7 +40,6 @@ pub struct TrayController {
     status_item: MenuItem,
     capture_item: CheckMenuItem,
     system_proxy_item: CheckMenuItem,
-    local_proxy_item: CheckMenuItem,
     autostart_item: CheckMenuItem,
 }
 
@@ -52,7 +49,6 @@ impl TrayController {
         let id_stub_rules = MenuId::new("mitm.stub_rules");
         let id_capture = MenuId::new("mitm.capture");
         let id_sys_proxy = MenuId::new("mitm.sys_proxy");
-        let id_local_proxy = MenuId::new("mitm.local_proxy");
         let id_connections = MenuId::new("mitm.connections");
         let id_preferences = MenuId::new("mitm.preferences");
         let id_autostart = MenuId::new("mitm.autostart");
@@ -75,8 +71,6 @@ impl TrayController {
             initial.system_proxy_state == SystemProxyState::Active,
             system_proxy_accelerator(),
         );
-        let local_proxy_item =
-            CheckMenuItem::with_id(id_local_proxy.clone(), "内置代理", true, initial.local_proxy_running, None);
         let connections_item = MenuItem::with_id(id_connections.clone(), "连接…", true, None);
         let preferences_item = MenuItem::with_id(id_preferences.clone(), "设置…", true, settings_accelerator());
         let autostart_item =
@@ -93,7 +87,6 @@ impl TrayController {
         #[cfg(target_os = "macos")]
         let system_proxy_menu_index = menu.items().len() as isize;
         menu.append(&system_proxy_item)?;
-        menu.append(&local_proxy_item)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&connections_item)?;
         menu.append(&preferences_item)?;
@@ -132,8 +125,6 @@ impl TrayController {
                 Some(TrayAction::ToggleCapture)
             } else if event.id == id_sys_proxy {
                 Some(TrayAction::ToggleSystemProxy)
-            } else if event.id == id_local_proxy {
-                Some(TrayAction::ToggleLocalProxy)
             } else if event.id == id_connections {
                 Some(TrayAction::OpenConnections)
             } else if event.id == id_preferences {
@@ -176,7 +167,6 @@ impl TrayController {
             status_item,
             capture_item,
             system_proxy_item,
-            local_proxy_item,
             autostart_item,
         };
         controller.apply_system_proxy_state(initial.system_proxy_state);
@@ -188,7 +178,6 @@ impl TrayController {
         self.capture_item.set_checked(snapshot.capture_enabled);
         self.capture_item.set_enabled(!snapshot.capture_locked);
         self.apply_system_proxy_state(snapshot.system_proxy_state);
-        self.local_proxy_item.set_checked(snapshot.local_proxy_running);
         self.autostart_item.set_checked(snapshot.autostart_enabled);
         let _ = self._tray.set_tooltip(Some(&snapshot.status_line));
     }
