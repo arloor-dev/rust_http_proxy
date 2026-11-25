@@ -273,6 +273,13 @@ impl MitmClient {
         }
     }
 
+    pub async fn clear_tls_errors(&self) -> Result<()> {
+        match &self.backend {
+            ClientBackend::Local(handle) => handle.clear_tls_errors().await.map_err(|e| anyhow!("{e}")),
+            ClientBackend::Remote(http) => self.request_empty(http, Method::DELETE, "/tls-errors", None).await,
+        }
+    }
+
     pub async fn get_recent_requests(&self) -> Result<Vec<RecentProxyRequest>> {
         match &self.backend {
             ClientBackend::Local(handle) => Ok(handle

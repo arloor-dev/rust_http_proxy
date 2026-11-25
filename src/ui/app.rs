@@ -151,6 +151,7 @@ pub struct MitmDesktopApp {
     history_dirty: bool,
     loading_more: bool,
     clearing_records: bool,
+    clearing_tls_errors: bool,
     deleting_target: bool,
     active_record_id: Option<String>,
     show_detail: bool,
@@ -344,6 +345,7 @@ impl MitmDesktopApp {
             history_dirty: false,
             loading_more: false,
             clearing_records: false,
+            clearing_tls_errors: false,
             deleting_target: false,
             active_record_id: None,
             show_detail: false,
@@ -1197,6 +1199,39 @@ impl MitmDesktopApp {
         .detach();
     }
 
+    fn clear_tls_errors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.clearing_tls_errors {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.clearing_tls_errors = true;
+        cx.notify();
+        let window_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let res = crate::runtime::spawn(async move { client.clear_tls_errors().await }).await;
+            let _ = window_handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.clearing_tls_errors = false;
+                    match res {
+                        Ok(Ok(())) => {
+                            this.tls_errors.clear();
+                            this.show_tls_errors = false;
+                            this.refresh_meta(window, cx);
+                            this.show_toast("已清空 CA 未信任统计".to_owned(), cx);
+                        }
+                        Ok(Err(err)) | Err(err) => {
+                            this.error = Some(err.to_string());
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
     fn download_ca_dialog(&mut self, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
@@ -1721,6 +1756,17 @@ impl Render for MitmDesktopApp {
                                                             })),
                                                     )
                                                 })
+                                                .child(
+                                                    Button::new("tls-err-clear")
+                                                        .xsmall()
+                                                        .outline()
+                                                        .loading(self.clearing_tls_errors)
+                                                        .disabled(self.clearing_tls_errors)
+                                                        .label(if self.clearing_tls_errors { "清空中…" } else { "清空统计" })
+                                                        .on_click(cx.listener(|this, _, window, cx| {
+                                                            this.clear_tls_errors(window, cx);
+                                                        })),
+                                                )
                                                 .child(Button::new("tls-err-close").xsmall().ghost().label("×").on_click(
                                                     cx.listener(|this, _, _, cx| {
                                                         this.show_tls_errors = false;
