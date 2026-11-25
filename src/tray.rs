@@ -2,12 +2,16 @@
 
 use anyhow::{Context, Result};
 use tokio::sync::mpsc;
+use tray_icon::menu::accelerator::Accelerator;
+#[cfg(target_os = "macos")]
+use tray_icon::menu::accelerator::{Code, Modifiers};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 #[derive(Clone, Debug)]
 pub enum TrayAction {
     ShowWindow,
+    OpenStubRules,
     ToggleCapture,
     ToggleSystemProxy,
     ToggleLocalProxy,
@@ -39,6 +43,7 @@ pub struct TrayController {
 impl TrayController {
     pub fn new(initial: &TraySnapshot) -> Result<(Self, mpsc::UnboundedReceiver<TrayAction>)> {
         let id_open = MenuId::new("mitm.open");
+        let id_stub_rules = MenuId::new("mitm.stub_rules");
         let id_capture = MenuId::new("mitm.capture");
         let id_sys_proxy = MenuId::new("mitm.sys_proxy");
         let id_local_proxy = MenuId::new("mitm.local_proxy");
@@ -48,7 +53,8 @@ impl TrayController {
         let id_quit = MenuId::new("mitm.quit");
 
         let status_item = MenuItem::with_id("mitm.status", &initial.status_line, false, None);
-        let open_item = MenuItem::with_id(id_open.clone(), "打开主窗口", true, None);
+        let open_item = MenuItem::with_id(id_open.clone(), "打开主窗口", true, open_window_accelerator());
+        let stub_rules_item = MenuItem::with_id(id_stub_rules.clone(), "Stub 规则…", true, stub_rules_accelerator());
         let capture_item = CheckMenuItem::with_id(
             id_capture.clone(),
             "明文抓取",
@@ -75,6 +81,7 @@ impl TrayController {
         menu.append(&status_item)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&open_item)?;
+        menu.append(&stub_rules_item)?;
         menu.append(&capture_item)?;
         menu.append(&system_proxy_item)?;
         menu.append(&local_proxy_item)?;
@@ -107,6 +114,8 @@ impl TrayController {
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
             let action = if event.id == id_open {
                 Some(TrayAction::ShowWindow)
+            } else if event.id == id_stub_rules {
+                Some(TrayAction::OpenStubRules)
             } else if event.id == id_capture {
                 Some(TrayAction::ToggleCapture)
             } else if event.id == id_sys_proxy {
@@ -167,6 +176,28 @@ impl TrayController {
         self.local_proxy_item.set_checked(snapshot.local_proxy_running);
         self.autostart_item.set_checked(snapshot.autostart_enabled);
         let _ = self._tray.set_tooltip(Some(&snapshot.status_line));
+    }
+}
+
+fn open_window_accelerator() -> Option<Accelerator> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(Accelerator::new(Modifiers::META, Code::KeyM))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+fn stub_rules_accelerator() -> Option<Accelerator> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(Accelerator::new(Modifiers::META, Code::KeyS))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
     }
 }
 
@@ -257,5 +288,21 @@ mod tests {
     #[test]
     fn builds_tray_icon_pixels() {
         let (_, _) = build_tray_icon().unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_open_window_tray_item_uses_cmd_m() {
+        let accel = open_window_accelerator().expect("expected macOS Cmd+M accelerator");
+        assert_eq!(accel.modifiers(), Modifiers::META);
+        assert_eq!(accel.key(), Code::KeyM);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_stub_rules_tray_item_uses_cmd_s() {
+        let accel = stub_rules_accelerator().expect("expected macOS Cmd+S accelerator");
+        assert_eq!(accel.modifiers(), Modifiers::META);
+        assert_eq!(accel.key(), Code::KeyS);
     }
 }

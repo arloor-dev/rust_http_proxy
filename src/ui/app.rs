@@ -141,6 +141,10 @@ pub struct MitmDesktopApp {
     expanded_host: String,
     show_tls_errors: bool,
     ca_warning_dismissed: bool,
+    ca_trusted: Option<bool>,
+    checking_ca_trust: bool,
+    ca_trust_req_seq: u64,
+    ca_trust_checked_epoch: Option<u64>,
     trusting_ca: bool,
     show_body_limit_menu: bool,
     pin_to_latest: bool,
@@ -330,6 +334,10 @@ impl MitmDesktopApp {
             expanded_host: String::new(),
             show_tls_errors: false,
             ca_warning_dismissed: false,
+            ca_trusted: None,
+            checking_ca_trust: false,
+            ca_trust_req_seq: 0,
+            ca_trust_checked_epoch: None,
             trusting_ca: false,
             show_body_limit_menu: false,
             pin_to_latest: true,
@@ -514,6 +522,10 @@ impl MitmDesktopApp {
         self.live = false;
         self.settings = None;
         self.ca_warning_dismissed = false;
+        self.ca_trusted = None;
+        self.checking_ca_trust = false;
+        self.ca_trust_req_seq += 1;
+        self.ca_trust_checked_epoch = None;
         self.error = None;
         self.records.clear();
         self.records_total = 0;
@@ -718,13 +730,25 @@ impl MitmDesktopApp {
                                 this.target_suffix_filter.clear();
                             }
                             let prev_ca_available = this.settings.as_ref().map(|s| s.ca_available);
-                            if prev_ca_available == Some(true) && !settings.ca_available {
+                            let ca_available = settings.ca_available;
+                            if prev_ca_available == Some(true) && !ca_available {
                                 this.ca_warning_dismissed = false;
                             }
                             this.settings = Some(settings);
                             this.targets = targets.clone();
                             this.groups = groups;
                             this.tls_errors = tls_errors;
+                            if !ca_available {
+                                this.ca_trusted = None;
+                                this.checking_ca_trust = false;
+                                this.ca_trust_req_seq += 1;
+                                this.ca_trust_checked_epoch = None;
+                            } else if this.ca_trust_checked_epoch != Some(this.connection_epoch)
+                                || prev_ca_available == Some(false)
+                            {
+                                this.ca_trust_checked_epoch = Some(this.connection_epoch);
+                                this.check_active_ca_trust(false, cx);
+                            }
                             if let Some(ActiveModal::RecentRequests { view, .. }) = &this.modal {
                                 let reqs = this.recent_requests.clone();
                                 view.update(cx, |v, cx| v.update_data(reqs, targets, cx));
@@ -1203,6 +1227,56 @@ impl MitmDesktopApp {
         .detach();
     }
 
+    fn check_active_ca_trust(&mut self, notify_toast: bool, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.ca_trust_req_seq += 1;
+        let seq = self.ca_trust_req_seq;
+        self.checking_ca_trust = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = crate::runtime::spawn(async move {
+                let pem = client.download_ca_pem_string().await?;
+                let trusted = tokio::task::spawn_blocking(move || native_os::is_ca_pem_trusted(&pem))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                Ok::<_, anyhow::Error>(trusted)
+            })
+            .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this.ca_trust_req_seq != seq {
+                    return;
+                }
+                this.checking_ca_trust = false;
+                match res {
+                    Ok(Ok(trusted)) => {
+                        this.ca_trusted = trusted;
+                        if notify_toast {
+                            let msg = match trusted {
+                                Some(true) => "当前代理的 MITM CA 已被本机系统信任",
+                                Some(false) => "当前代理的 MITM CA 尚未被本机系统信任，请点击「⚠ 信任 CA」安装",
+                                None => "当前平台暂不支持自动检查 CA 系统信任状态",
+                            };
+                            this.show_toast_for(msg.to_owned(), Duration::from_millis(2800), cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                    Ok(Err(err)) | Err(err) => {
+                        if notify_toast {
+                            this.error = Some(format!("检查 CA 信任状态失败: {err}"));
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     fn trust_active_ca(&mut self, cx: &mut Context<Self>) {
         if self.trusting_ca {
             return;
@@ -1211,6 +1285,9 @@ impl MitmDesktopApp {
             return;
         };
         self.trusting_ca = true;
+        self.ca_trust_req_seq += 1;
+        let seq = self.ca_trust_req_seq;
+        self.checking_ca_trust = false;
         self.error = None;
         self.show_toast("正在拉取 CA 并唤起系统信任授权…".to_owned(), cx);
         cx.notify();
@@ -1218,15 +1295,23 @@ impl MitmDesktopApp {
         cx.spawn(async move |this, cx| {
             let res = crate::runtime::spawn(async move {
                 let pem = client.download_ca_pem_string().await?;
-                tokio::task::spawn_blocking(move || native_os::trust_ca_pem(&pem))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))?
+                tokio::task::spawn_blocking(move || {
+                    let msg = native_os::trust_ca_pem(&pem)?;
+                    let trusted = native_os::is_ca_pem_trusted(&pem).or(Some(true));
+                    Ok::<_, anyhow::Error>((msg, trusted))
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?
             })
             .await;
             let _ = this.update(cx, |this, cx| {
                 this.trusting_ca = false;
                 match res {
-                    Ok(Ok(msg)) => {
+                    Ok(Ok((msg, trusted))) => {
+                        if this.ca_trust_req_seq == seq {
+                            this.ca_trusted = trusted;
+                            this.ca_trust_checked_epoch = Some(this.connection_epoch);
+                        }
                         this.error = None;
                         this.show_toast_for(msg, Duration::from_millis(3600), cx);
                     }
@@ -1302,8 +1387,18 @@ impl MitmDesktopApp {
         let cfg = self.config.clone();
         let connected_embedded = self.connection.embedded.is_some();
         let active_ca_available = self.settings.as_ref().map(|s| s.ca_available);
-        let view = cx
-            .new(|cx| ConnectionModalView::new(cfg, connected_embedded, active_ca_available, force_local, window, cx));
+        let active_ca_trusted = self.ca_trusted;
+        let view = cx.new(|cx| {
+            ConnectionModalView::new(
+                cfg,
+                connected_embedded,
+                active_ca_available,
+                active_ca_trusted,
+                force_local,
+                window,
+                cx,
+            )
+        });
         // Move focus off main-window inputs: their `clean_on_escape` would otherwise consume Esc.
         window.focus(&view.focus_handle(cx), cx);
         let sub = cx.subscribe_in(&view, window, |this, _, ev: &ConnectionModalEvent, window, cx| match ev {
@@ -1321,7 +1416,15 @@ impl MitmDesktopApp {
             }
             ConnectionModalEvent::LocalProxyChanged => {
                 this.sync_tray(cx);
+                if this.connection.embedded.is_some() && this.settings.as_ref().is_some_and(|s| s.ca_available) {
+                    this.check_active_ca_trust(false, cx);
+                }
                 cx.notify();
+            }
+            ConnectionModalEvent::CaTrustChanged => {
+                if this.settings.as_ref().is_some_and(|s| s.ca_available) {
+                    this.check_active_ca_trust(false, cx);
+                }
             }
             ConnectionModalEvent::OpenPreferences => {
                 // Defer so the connection modal's subscription is not dropped while it is dispatching.
@@ -1876,8 +1979,32 @@ impl MitmDesktopApp {
                     .gap(px(6.))
                     .when_some(ca_state, |d, ca_available| {
                         if ca_available {
-                            d.child(
-                                Button::new("btn-trust-ca")
+                            let trust_btn = match self.ca_trusted {
+                                Some(true) => Button::new("btn-trust-ca")
+                                    .xsmall()
+                                    .outline()
+                                    .loading(self.checking_ca_trust)
+                                    .disabled(self.trusting_ca || self.checking_ca_trust)
+                                    .label("✓ CA 已信任")
+                                    .tooltip("当前代理的 MITM CA 已被本机系统信任（点击重新检查）")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.check_active_ca_trust(true, cx);
+                                    })),
+                                Some(false) => Button::new("btn-trust-ca")
+                                    .xsmall()
+                                    .warning()
+                                    .loading(self.trusting_ca)
+                                    .disabled(self.trusting_ca)
+                                    .label(if self.trusting_ca {
+                                        "信任中…"
+                                    } else {
+                                        "⚠ 信任 CA"
+                                    })
+                                    .tooltip("检测到本机系统尚未信任当前代理的 MITM CA，点击一键安装并信任")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.trust_active_ca(cx);
+                                    })),
+                                None => Button::new("btn-trust-ca")
                                     .xsmall()
                                     .outline()
                                     .loading(self.trusting_ca)
@@ -1887,12 +2014,12 @@ impl MitmDesktopApp {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.trust_active_ca(cx);
                                     })),
-                            )
-                            .child(
+                            };
+                            d.child(trust_btn).child(
                                 Button::new("btn-dl-ca")
                                     .xsmall()
                                     .outline()
-                                    .label("● 下载 CA")
+                                    .label("下载 CA")
                                     .tooltip("导出服务端 MITM CA 证书到本地")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.download_ca_dialog(cx);

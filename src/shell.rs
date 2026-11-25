@@ -53,10 +53,10 @@ fn default_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("f5", RefreshView, None),
         KeyBinding::new("cmd-f", FocusSearch, None),
         KeyBinding::new("cmd-k", OpenClearConfirm, None),
-        KeyBinding::new("cmd-shift-s", OpenStubRules, None),
-        KeyBinding::new("cmd-shift-l", OpenRecentRequests, None),
+        KeyBinding::new("cmd-s", OpenStubRules, None),
+        KeyBinding::new("cmd-l", OpenRecentRequests, None),
         KeyBinding::new("cmd-e", ToggleCapture, None),
-        KeyBinding::new("cmd-shift-p", ToggleSystemProxy, None),
+        KeyBinding::new("cmd-p", ToggleSystemProxy, None),
     ]
 }
 
@@ -71,10 +71,10 @@ fn default_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("f5", RefreshView, None),
         KeyBinding::new("ctrl-f", FocusSearch, None),
         KeyBinding::new("ctrl-k", OpenClearConfirm, None),
-        KeyBinding::new("ctrl-shift-s", OpenStubRules, None),
-        KeyBinding::new("ctrl-shift-l", OpenRecentRequests, None),
+        KeyBinding::new("ctrl-s", OpenStubRules, None),
+        KeyBinding::new("ctrl-l", OpenRecentRequests, None),
         KeyBinding::new("ctrl-e", ToggleCapture, None),
-        KeyBinding::new("ctrl-shift-p", ToggleSystemProxy, None),
+        KeyBinding::new("ctrl-p", ToggleSystemProxy, None),
     ]
 }
 
@@ -171,9 +171,7 @@ pub fn install_native_menus(cx: &mut App) {
         });
     });
     cx.on_action(|_: &OpenStubRules, cx| {
-        with_app_deferred(cx, |this, window, cx| {
-            this.open_stub_rules_from_shell(window, cx);
-        });
+        cx.defer(show_and_open_stub_rules);
     });
     cx.on_action(|_: &OpenRecentRequests, cx| {
         with_app_deferred(cx, |this, window, cx| {
@@ -504,6 +502,10 @@ pub fn show_and_open_preferences(cx: &mut App) {
     show_and_update_app(cx, |this, window, cx| this.open_preferences_from_shell(window, cx));
 }
 
+pub fn show_and_open_stub_rules(cx: &mut App) {
+    show_and_update_app(cx, |this, window, cx| this.open_stub_rules_from_shell(window, cx));
+}
+
 pub fn toggle_system_proxy(preferred_origin: Option<&str>) -> anyhow::Result<bool> {
     if system_proxy::is_enabled() {
         system_proxy::disable()?;
@@ -541,6 +543,9 @@ pub fn handle_tray_action(action: TrayAction, cx: &mut App) {
     match action {
         TrayAction::ShowWindow => {
             show_main_window(cx);
+        }
+        TrayAction::OpenStubRules => {
+            show_and_open_stub_rules(cx);
         }
         TrayAction::OpenConnections => {
             show_and_open_connections(cx);
@@ -646,8 +651,16 @@ mod tests {
             .iter()
             .map(|b| b.keystrokes().iter().map(|k| k.key()).collect::<Vec<_>>().join(" "))
             .collect();
-        for expected in ["q", "w", ",", "r", "f", "k"] {
+        for expected in ["q", "w", ",", "r", "f", "k", "s", "l", "p"] {
             assert!(keys.iter().any(|k| k == expected), "missing expected shortcut key '{expected}' in {keys:?}");
+        }
+        for key in ["s", "l", "p"] {
+            assert!(
+                bindings.iter().any(|b| b.keystrokes().len() == 1
+                    && b.keystrokes()[0].key() == key
+                    && !b.keystrokes()[0].modifiers().shift),
+                "expected '{key}' shortcut without Shift modifier"
+            );
         }
     }
 }

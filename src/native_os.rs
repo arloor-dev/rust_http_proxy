@@ -177,6 +177,58 @@ fn sync_macos_plist_at(plist: &Path, exe: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// Check whether the given MITM CA PEM certificate file is currently trusted by the OS for TLS/SSL.
+/// Returns `None` when the file is missing/unreadable/invalid PEM or the current platform does not
+/// support automatic trust checks.
+pub fn is_ca_certificate_trusted(cert_path: &Path) -> Option<bool> {
+    if !cert_path.is_file() {
+        return None;
+    }
+    let pem = std::fs::read_to_string(cert_path).ok()?;
+    let der = pem_to_der(&pem).ok()?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = der;
+        is_ca_file_trusted_macos(cert_path)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        windows::is_root_certificate_trusted(&der)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = der;
+        None
+    }
+}
+
+/// Check whether a MITM CA PEM certificate string (e.g. fetched from a remote proxy or embedded
+/// proxy handle) is currently trusted by the OS for TLS/SSL.
+/// Returns `None` when the PEM is invalid or the current platform does not support trust checks.
+pub fn is_ca_pem_trusted(pem: &str) -> Option<bool> {
+    let der = pem_to_der(pem).ok()?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = der;
+        with_temp_ca_file_macos(pem, is_ca_file_trusted_macos).ok().flatten()
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        windows::is_root_certificate_trusted(&der)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = der;
+        None
+    }
+}
+
 /// Install and trust the given MITM CA PEM certificate file in the current user's OS trust store.
 pub fn trust_ca_certificate(cert_path: &Path) -> Result<String> {
     if !cert_path.exists() {
@@ -212,16 +264,7 @@ pub fn trust_ca_pem(pem: &str) -> Result<String> {
     #[cfg(target_os = "macos")]
     {
         let _ = der;
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let tmp_path = std::env::temp_dir().join(format!("mitm-desktop-ca-{}-{unique}.crt", std::process::id()));
-        std::fs::write(&tmp_path, pem)
-            .map_err(|e| anyhow::anyhow!("写入临时 CA 证书失败 {}: {e}", tmp_path.display()))?;
-        let result = trust_ca_file_macos(&tmp_path);
-        let _ = std::fs::remove_file(&tmp_path);
-        result
+        with_temp_ca_file_macos(pem, trust_ca_file_macos)?
     }
 
     #[cfg(target_os = "windows")]
@@ -237,7 +280,40 @@ pub fn trust_ca_pem(pem: &str) -> Result<String> {
 }
 
 #[cfg(target_os = "macos")]
+fn with_temp_ca_file_macos<T>(pem: &str, f: impl FnOnce(&Path) -> T) -> Result<T> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = std::env::temp_dir().join(format!("mitm-desktop-ca-{}-{unique}-{seq}.crt", std::process::id()));
+    std::fs::write(&tmp_path, pem).map_err(|e| anyhow::anyhow!("写入临时 CA 证书失败 {}: {e}", tmp_path.display()))?;
+    let result = f(&tmp_path);
+    let _ = std::fs::remove_file(&tmp_path);
+    Ok(result)
+}
+
+#[cfg(target_os = "macos")]
+fn is_ca_file_trusted_macos(cert_path: &Path) -> Option<bool> {
+    if !cert_path.is_file() {
+        return None;
+    }
+    let output = std::process::Command::new("security")
+        .args(["verify-cert", "-L", "-l", "-q", "-p", "ssl", "-c"])
+        .arg(cert_path)
+        .output()
+        .ok()?;
+    Some(output.status.success())
+}
+
+#[cfg(target_os = "macos")]
 fn trust_ca_file_macos(cert_path: &Path) -> Result<String> {
+    if is_ca_file_trusted_macos(cert_path) == Some(true) {
+        return Ok("MITM CA 已被当前系统信任，无需重复安装".to_owned());
+    }
     let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("无法定位用户主目录"))?;
     let keychain = home.join("Library").join("Keychains").join("login.keychain-db");
     let output = std::process::Command::new("security")
@@ -289,9 +365,10 @@ mod windows {
     use anyhow::{Result, anyhow};
     use windows_sys::Win32::Foundation::{ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, GetLastError};
     use windows_sys::Win32::Security::Cryptography::{
-        CALG_SHA1, CERT_FIND_SHA1_HASH, CERT_STORE_ADD_NEW, CERT_STORE_PROV_SYSTEM_W, CERT_SYSTEM_STORE_CURRENT_USER,
-        CRYPT_INTEGER_BLOB, CertAddEncodedCertificateToStore, CertCloseStore, CertFindCertificateInStore,
-        CertFreeCertificateContext, CertOpenStore, CryptHashCertificate, PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
+        CALG_SHA1, CERT_FIND_SHA1_HASH, CERT_STORE_ADD_NEW, CERT_STORE_PROV_SYSTEM_W, CERT_STORE_READONLY_FLAG,
+        CERT_SYSTEM_STORE_CURRENT_USER, CERT_SYSTEM_STORE_LOCAL_MACHINE, CRYPT_INTEGER_BLOB,
+        CertAddEncodedCertificateToStore, CertCloseStore, CertFindCertificateInStore, CertFreeCertificateContext,
+        CertOpenStore, CryptHashCertificate, PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
     };
     use windows_sys::Win32::System::Registry::{
         HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
@@ -377,9 +454,72 @@ mod windows {
         Ok(())
     }
 
+    fn sha1_thumbprint(der: &[u8]) -> Option<([u8; 20], u32)> {
+        let mut sha1 = [0u8; 20];
+        let mut sha1_len = sha1.len() as u32;
+        let hashed = unsafe {
+            CryptHashCertificate(0, CALG_SHA1, 0, der.as_ptr(), der.len() as u32, sha1.as_mut_ptr(), &mut sha1_len)
+        };
+        (hashed != 0).then_some((sha1, sha1_len))
+    }
+
+    fn root_store_contains_sha1(store_flag: u32, sha1: &[u8], sha1_len: u32) -> Option<bool> {
+        let encoding = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
+        let store_name = wide("Root");
+        let store = unsafe {
+            CertOpenStore(
+                CERT_STORE_PROV_SYSTEM_W,
+                0,
+                0,
+                store_flag | CERT_STORE_READONLY_FLAG,
+                store_name.as_ptr().cast(),
+            )
+        };
+        if store.is_null() {
+            return None;
+        }
+        let blob = CRYPT_INTEGER_BLOB {
+            cbData: sha1_len,
+            pbData: sha1.as_ptr().cast_mut(),
+        };
+        let existing = unsafe {
+            CertFindCertificateInStore(
+                store,
+                encoding,
+                0,
+                CERT_FIND_SHA1_HASH,
+                (&raw const blob).cast(),
+                std::ptr::null(),
+            )
+        };
+        let found = !existing.is_null();
+        if found {
+            unsafe { CertFreeCertificateContext(existing) };
+        }
+        unsafe { CertCloseStore(store, 0) };
+        Some(found)
+    }
+
+    pub fn is_root_certificate_trusted(der: &[u8]) -> Option<bool> {
+        let (sha1, sha1_len) = sha1_thumbprint(der)?;
+        let mut checked_any = false;
+        for store_flag in [CERT_SYSTEM_STORE_CURRENT_USER, CERT_SYSTEM_STORE_LOCAL_MACHINE] {
+            if let Some(found) = root_store_contains_sha1(store_flag, &sha1, sha1_len) {
+                checked_any = true;
+                if found {
+                    return Some(true);
+                }
+            }
+        }
+        checked_any.then_some(false)
+    }
+
     /// Add a DER certificate to CurrentUser\Root. Windows itself shows the security
     /// confirmation dialog for root store changes, the same way macOS prompts for Keychain trust.
     pub fn trust_root_certificate(der: &[u8]) -> Result<String> {
+        if is_root_certificate_trusted(der) == Some(true) {
+            return Ok("MITM CA 已被当前系统信任，无需重复安装".to_owned());
+        }
         let encoding = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
         let store_name = wide("Root");
         let store = unsafe {
@@ -390,12 +530,7 @@ mod windows {
         }
 
         let result = (|| {
-            let mut sha1 = [0u8; 20];
-            let mut sha1_len = sha1.len() as u32;
-            let hashed = unsafe {
-                CryptHashCertificate(0, CALG_SHA1, 0, der.as_ptr(), der.len() as u32, sha1.as_mut_ptr(), &mut sha1_len)
-            };
-            if hashed != 0 {
+            if let Some((mut sha1, sha1_len)) = sha1_thumbprint(der) {
                 let blob = CRYPT_INTEGER_BLOB {
                     cbData: sha1_len,
                     pbData: sha1.as_mut_ptr(),
@@ -491,6 +626,29 @@ mod tests {
         assert!(super::trust_ca_pem("").is_err());
         assert!(super::trust_ca_pem("<html>404</html>").is_err());
         assert!(super::trust_ca_pem("-----BEGIN CERTIFICATE-----\n!!!invalid!!!\n-----END CERTIFICATE-----").is_err());
+        assert_eq!(super::is_ca_pem_trusted(""), None);
+        assert_eq!(super::is_ca_pem_trusted("<html>404</html>"), None);
+        assert_eq!(super::is_ca_certificate_trusted(Path::new("/nonexistent/mitm-ca.pem")), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_reports_untrusted_for_ephemeral_ca() {
+        let mut params = rcgen::CertificateParams::default();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "mitm-desktop-untrusted-test-ca");
+        let key = rcgen::KeyPair::generate().expect("generate key");
+        let cert = params.self_signed(&key).expect("self-sign ca");
+        let pem = cert.pem();
+
+        assert_eq!(super::is_ca_pem_trusted(&pem), Some(false));
+
+        let path = std::env::temp_dir().join(format!("mitm-desktop-untrusted-test-{}.pem", std::process::id()));
+        std::fs::write(&path, &pem).expect("write temp cert");
+        assert_eq!(super::is_ca_certificate_trusted(&path), Some(false));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[cfg(target_os = "windows")]
