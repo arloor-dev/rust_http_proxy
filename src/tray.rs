@@ -5,8 +5,10 @@ use tokio::sync::mpsc;
 use tray_icon::menu::accelerator::Accelerator;
 #[cfg(target_os = "macos")]
 use tray_icon::menu::accelerator::{Code, Modifiers};
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+use crate::system_proxy::SystemProxyState;
 
 #[derive(Clone, Debug)]
 pub enum TrayAction {
@@ -18,6 +20,7 @@ pub enum TrayAction {
     OpenConnections,
     OpenPreferences,
     ToggleAutostart,
+    ToggleAutoStartLocalProxy,
     Quit,
 }
 
@@ -26,18 +29,24 @@ pub struct TraySnapshot {
     pub status_line: String,
     pub capture_enabled: bool,
     pub capture_locked: bool,
-    pub system_proxy_enabled: bool,
+    pub system_proxy_state: SystemProxyState,
     pub local_proxy_running: bool,
     pub autostart_enabled: bool,
+    pub auto_start_local_proxy: bool,
 }
 
 pub struct TrayController {
     _tray: TrayIcon,
+    #[cfg(target_os = "macos")]
+    menu: Menu,
+    #[cfg(target_os = "macos")]
+    system_proxy_menu_index: isize,
     status_item: MenuItem,
     capture_item: CheckMenuItem,
     system_proxy_item: CheckMenuItem,
     local_proxy_item: CheckMenuItem,
     autostart_item: CheckMenuItem,
+    auto_start_local_proxy_item: CheckMenuItem,
 }
 
 impl TrayController {
@@ -50,6 +59,7 @@ impl TrayController {
         let id_connections = MenuId::new("mitm.connections");
         let id_preferences = MenuId::new("mitm.preferences");
         let id_autostart = MenuId::new("mitm.autostart");
+        let id_auto_local_proxy = MenuId::new("mitm.auto_local_proxy");
         let id_quit = MenuId::new("mitm.quit");
 
         let status_item = MenuItem::with_id("mitm.status", &initial.status_line, false, None);
@@ -60,22 +70,38 @@ impl TrayController {
             "明文抓取",
             !initial.capture_locked,
             initial.capture_enabled,
-            None,
+            capture_accelerator(),
         );
-        let system_proxy_item =
-            CheckMenuItem::with_id(id_sys_proxy.clone(), "接管系统代理", true, initial.system_proxy_enabled, None);
+        let system_proxy_item = CheckMenuItem::with_id(
+            id_sys_proxy.clone(),
+            system_proxy_label(initial.system_proxy_state),
+            true,
+            initial.system_proxy_state == SystemProxyState::Active,
+            system_proxy_accelerator(),
+        );
         let local_proxy_item =
             CheckMenuItem::with_id(id_local_proxy.clone(), "内置代理", true, initial.local_proxy_running, None);
         let connections_item = MenuItem::with_id(id_connections.clone(), "连接…", true, None);
-        let preferences_item = MenuItem::with_id(id_preferences.clone(), "偏好设置…", true, None);
+        let preferences_item = MenuItem::with_id(id_preferences.clone(), "设置…", true, settings_accelerator());
         let autostart_item = CheckMenuItem::with_id(
             id_autostart.clone(),
-            "登录时自动启动（静默驻留）",
+            "登录系统时自动启动（静默驻留）",
             true,
             initial.autostart_enabled,
             None,
         );
-        let quit_item = MenuItem::with_id(id_quit.clone(), "退出 MITM Desktop", true, None);
+        let auto_start_local_proxy_item = CheckMenuItem::with_id(
+            id_auto_local_proxy.clone(),
+            "打开应用时自动启动内置代理",
+            true,
+            initial.auto_start_local_proxy,
+            None,
+        );
+        let auto_submenu = Submenu::with_id("mitm.auto_menu", "自动启动", true);
+        auto_submenu.append(&autostart_item)?;
+        auto_submenu.append(&auto_start_local_proxy_item)?;
+
+        let quit_item = MenuItem::with_id(id_quit.clone(), "退出 MITM Desktop", true, quit_accelerator());
 
         let menu = Menu::new();
         menu.append(&status_item)?;
@@ -83,14 +109,19 @@ impl TrayController {
         menu.append(&open_item)?;
         menu.append(&stub_rules_item)?;
         menu.append(&capture_item)?;
+        #[cfg(target_os = "macos")]
+        let system_proxy_menu_index = menu.items().len() as isize;
         menu.append(&system_proxy_item)?;
         menu.append(&local_proxy_item)?;
         menu.append(&PredefinedMenuItem::separator())?;
+        menu.append(&auto_submenu)?;
         menu.append(&connections_item)?;
         menu.append(&preferences_item)?;
-        menu.append(&autostart_item)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&quit_item)?;
+
+        #[cfg(target_os = "macos")]
+        let menu_handle = menu.clone();
 
         let (icon, _is_template) = build_tray_icon()?;
         let mut builder = TrayIconBuilder::new()
@@ -128,6 +159,8 @@ impl TrayController {
                 Some(TrayAction::OpenPreferences)
             } else if event.id == id_autostart {
                 Some(TrayAction::ToggleAutostart)
+            } else if event.id == id_auto_local_proxy {
+                Some(TrayAction::ToggleAutoStartLocalProxy)
             } else if event.id == id_quit {
                 Some(TrayAction::Quit)
             } else {
@@ -155,27 +188,76 @@ impl TrayController {
             }
         }));
 
-        Ok((
-            Self {
-                _tray: tray,
-                status_item,
-                capture_item,
-                system_proxy_item,
-                local_proxy_item,
-                autostart_item,
-            },
-            rx,
-        ))
+        let controller = Self {
+            _tray: tray,
+            #[cfg(target_os = "macos")]
+            menu: menu_handle,
+            #[cfg(target_os = "macos")]
+            system_proxy_menu_index,
+            status_item,
+            capture_item,
+            system_proxy_item,
+            local_proxy_item,
+            autostart_item,
+            auto_start_local_proxy_item,
+        };
+        controller.apply_system_proxy_state(initial.system_proxy_state);
+        Ok((controller, rx))
     }
 
     pub fn sync_state(&self, snapshot: &TraySnapshot) {
         self.status_item.set_text(&snapshot.status_line);
         self.capture_item.set_checked(snapshot.capture_enabled);
         self.capture_item.set_enabled(!snapshot.capture_locked);
-        self.system_proxy_item.set_checked(snapshot.system_proxy_enabled);
+        self.apply_system_proxy_state(snapshot.system_proxy_state);
         self.local_proxy_item.set_checked(snapshot.local_proxy_running);
         self.autostart_item.set_checked(snapshot.autostart_enabled);
+        self.auto_start_local_proxy_item
+            .set_checked(snapshot.auto_start_local_proxy);
         let _ = self._tray.set_tooltip(Some(&snapshot.status_line));
+    }
+
+    fn apply_system_proxy_state(&self, state: SystemProxyState) {
+        self.system_proxy_item.set_text(system_proxy_label(state));
+        self.system_proxy_item.set_checked(state == SystemProxyState::Active);
+        #[cfg(target_os = "macos")]
+        set_macos_menu_item_state(&self.menu, self.system_proxy_menu_index, state);
+    }
+}
+
+fn system_proxy_label(state: SystemProxyState) -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = state;
+        "接管系统代理"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        match state {
+            SystemProxyState::Inactive => "接管系统代理（未生效）",
+            SystemProxyState::Off | SystemProxyState::Active => "接管系统代理",
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn set_macos_menu_item_state(menu: &Menu, index: isize, state: SystemProxyState) {
+    use objc2_app_kit::{NSControlStateValueMixed, NSControlStateValueOff, NSControlStateValueOn, NSMenu};
+    use tray_icon::menu::ContextMenu as _;
+
+    let ns_menu_ptr = menu.ns_menu().cast::<NSMenu>();
+    if ns_menu_ptr.is_null() {
+        return;
+    }
+    // SAFETY: `TrayController` lives on the macOS main thread and retains `menu` for its lifetime.
+    let ns_menu = unsafe { &*ns_menu_ptr };
+    if let Some(item) = ns_menu.itemAtIndex(index) {
+        let value = match state {
+            SystemProxyState::Off => NSControlStateValueOff,
+            SystemProxyState::Inactive => NSControlStateValueMixed,
+            SystemProxyState::Active => NSControlStateValueOn,
+        };
+        item.setState(value);
     }
 }
 
@@ -194,6 +276,50 @@ fn stub_rules_accelerator() -> Option<Accelerator> {
     #[cfg(target_os = "macos")]
     {
         Some(Accelerator::new(Modifiers::META, Code::KeyS))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+fn capture_accelerator() -> Option<Accelerator> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(Accelerator::new(Modifiers::META, Code::KeyE))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+fn system_proxy_accelerator() -> Option<Accelerator> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(Accelerator::new(Modifiers::META, Code::KeyP))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+fn settings_accelerator() -> Option<Accelerator> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(Accelerator::new(Modifiers::META, Code::Comma))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+fn quit_accelerator() -> Option<Accelerator> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(Accelerator::new(Modifiers::META, Code::KeyQ))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -304,5 +430,20 @@ mod tests {
         let accel = stub_rules_accelerator().expect("expected macOS Cmd+S accelerator");
         assert_eq!(accel.modifiers(), Modifiers::META);
         assert_eq!(accel.key(), Code::KeyS);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_tray_items_use_expected_cmd_accelerators() {
+        for (accel, expected_key) in [
+            (capture_accelerator(), Code::KeyE),
+            (system_proxy_accelerator(), Code::KeyP),
+            (settings_accelerator(), Code::Comma),
+            (quit_accelerator(), Code::KeyQ),
+        ] {
+            let accel = accel.expect("expected macOS Cmd accelerator");
+            assert_eq!(accel.modifiers(), Modifiers::META);
+            assert_eq!(accel.key(), expected_key);
+        }
     }
 }

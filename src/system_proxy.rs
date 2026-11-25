@@ -6,9 +6,26 @@ use std::sync::{Mutex, OnceLock};
 
 use anyhow::Result;
 
+/// Tri-state status of "接管系统代理", matching Surge's macOS menu bar semantics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SystemProxyState {
+    /// Disabled by the user.
+    #[default]
+    Off,
+    /// Enabled by the user, but not currently effective (e.g. built-in proxy is stopped or
+    /// another app overwrote the OS system proxy). Rendered as `−` (`NSControlStateValueMixed`)
+    /// in the macOS menu bar tray.
+    Inactive,
+    /// Enabled by the user and currently active in the OS proxy configuration (`✓`).
+    Active,
+}
+
 #[derive(Clone, Debug)]
 struct ActiveProxyState {
+    host: String,
+    port: u16,
     target_addr: String,
+    os_matches: bool,
     #[cfg(target_os = "macos")]
     macos_snapshots: Vec<macos::ServiceProxySnapshot>,
     #[cfg(target_os = "windows")]
@@ -25,11 +42,57 @@ pub fn is_enabled() -> bool {
     slot().lock().map(|guard| guard.is_some()).unwrap_or(false)
 }
 
+/// Whether we enabled the OS proxy AND it is still believed to point at our target.
+pub fn is_effective() -> bool {
+    slot()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|s| s.os_matches))
+        .unwrap_or(false)
+}
+
 pub fn active_target() -> Option<String> {
     slot()
         .lock()
         .ok()
         .and_then(|guard| guard.as_ref().map(|s| s.target_addr.clone()))
+}
+
+/// Query the OS proxy settings to verify whether our takeover is still effective (or was
+/// overwritten externally, e.g. by another proxy app or System Settings).
+/// Returns `true` if the effective state changed.
+pub fn refresh_os_effective() -> bool {
+    let snapshot = slot().lock().ok().and_then(|guard| {
+        guard
+            .as_ref()
+            .map(|s| (s.host.clone(), s.port, s.target_addr.clone(), s.os_matches))
+    });
+    let Some((host, port, target_addr, prev)) = snapshot else {
+        return false;
+    };
+
+    #[cfg(target_os = "macos")]
+    let current = macos::os_proxy_matches(&host, port).unwrap_or(prev);
+    #[cfg(target_os = "windows")]
+    let current = {
+        let _ = (&host, port);
+        windows::os_proxy_matches(&target_addr).unwrap_or(prev)
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let current = {
+        let _ = (&host, port);
+        prev
+    };
+
+    if let Ok(mut guard) = slot().lock()
+        && let Some(state) = guard.as_mut()
+        && state.target_addr == target_addr
+    {
+        let changed = state.os_matches != current;
+        state.os_matches = current;
+        return changed;
+    }
+    false
 }
 
 pub fn enable(host: &str, port: u16) -> Result<()> {
@@ -46,7 +109,10 @@ pub fn enable(host: &str, port: u16) -> Result<()> {
         let snapshots = macos::enable_proxy(connect_host, port)?;
         if let Ok(mut guard) = slot().lock() {
             *guard = Some(ActiveProxyState {
+                host: connect_host.to_owned(),
+                port,
                 target_addr: format!("{connect_host}:{port}"),
+                os_matches: true,
                 macos_snapshots: snapshots,
             });
         }
@@ -62,7 +128,10 @@ pub fn enable(host: &str, port: u16) -> Result<()> {
         }
         if let Ok(mut guard) = slot().lock() {
             *guard = Some(ActiveProxyState {
+                host: connect_host.to_owned(),
+                port,
                 target_addr,
+                os_matches: true,
                 win_snapshot: snapshot,
             });
         }
@@ -84,11 +153,19 @@ pub fn disable() -> Result<()> {
 
     #[cfg(target_os = "macos")]
     {
+        // If another proxy app already took over the OS system proxy, do not clobber its settings.
+        if macos::os_proxy_matches(&state.host, state.port) == Some(false) {
+            return Ok(());
+        }
         macos::restore_proxies(&state.macos_snapshots)
     }
 
     #[cfg(target_os = "windows")]
     {
+        if windows::os_proxy_matches(&state.target_addr) == Some(false) {
+            windows::clear_persisted_snapshot();
+            return Ok(());
+        }
         windows::restore_proxy(&state.win_snapshot)?;
         windows::clear_persisted_snapshot();
         Ok(())
@@ -266,6 +343,75 @@ mod macos {
             None => Ok(()),
         }
     }
+
+    pub fn os_proxy_matches(host: &str, port: u16) -> Option<bool> {
+        let output = Command::new("scutil").arg("--proxy").output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Some(parse_scutil_proxy_matches(&stdout, host, port))
+    }
+
+    fn parse_scutil_proxy_matches(output: &str, host: &str, port: u16) -> bool {
+        let mut http_enabled = false;
+        let mut http_host = "";
+        let mut http_port = 0u16;
+        let mut https_enabled = false;
+        let mut https_host = "";
+        let mut https_port = 0u16;
+        for line in output.lines() {
+            let Some((k, v)) = line.split_once(':') else {
+                continue;
+            };
+            let key = k.trim();
+            let val = v.trim();
+            match key {
+                "HTTPEnable" => http_enabled = val == "1",
+                "HTTPProxy" => http_host = val,
+                "HTTPPort" => http_port = val.parse().unwrap_or(0),
+                "HTTPSEnable" => https_enabled = val == "1",
+                "HTTPSProxy" => https_host = val,
+                "HTTPSPort" => https_port = val.parse().unwrap_or(0),
+                _ => {}
+            }
+        }
+        http_enabled
+            && https_enabled
+            && http_port == port
+            && https_port == port
+            && http_host.eq_ignore_ascii_case(host)
+            && https_host.eq_ignore_ascii_case(host)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn parses_scutil_proxy_match_and_mismatch() {
+            let matching = r#"<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 7788
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7788
+  HTTPSProxy : 127.0.0.1
+}"#;
+            assert!(parse_scutil_proxy_matches(matching, "127.0.0.1", 7788));
+            assert!(!parse_scutil_proxy_matches(matching, "127.0.0.1", 6152));
+
+            let surge = r#"<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 6152
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 6152
+  HTTPSProxy : 127.0.0.1
+}"#;
+            assert!(!parse_scutil_proxy_matches(surge, "127.0.0.1", 7788));
+        }
+    }
 }
 
 /// Windows: per-connection WinINet options (the same API the "Proxy settings" page uses), so the
@@ -418,6 +564,10 @@ mod windows {
 
     fn points_to(current: &WinProxySnapshot, target_addr: &str) -> bool {
         current.flags & PROXY_TYPE_PROXY != 0 && current.server.eq_ignore_ascii_case(target_addr)
+    }
+
+    pub fn os_proxy_matches(target_addr: &str) -> Option<bool> {
+        query().ok().map(|current| points_to(&current, target_addr))
     }
 
     pub fn enable_proxy(target_addr: &str) -> Result<WinProxySnapshot> {

@@ -774,6 +774,11 @@ impl ConnectionModalView {
         };
         match local_proxy::start_local_proxy(&cfg) {
             Ok(conn) => {
+                if self.config.system_proxy_enabled
+                    && let Some((host, port)) = local_proxy::active_host_port()
+                {
+                    let _ = crate::system_proxy::enable(&host, port);
+                }
                 cx.emit(ConnectionModalEvent::LocalProxyChanged);
                 cx.emit(ConnectionModalEvent::Connect(conn));
                 cx.emit(ConnectionModalEvent::Close);
@@ -798,8 +803,9 @@ impl ConnectionModalView {
         self.notice = Some((NoticeTone::Success, "正在重启内置代理…".to_owned()));
         cx.notify();
 
+        let enable_system_proxy = self.config.system_proxy_enabled;
         cx.spawn(async move |this, cx| {
-            let result = crate::runtime::spawn(local_proxy::restart_local_proxy(cfg)).await;
+            let result = crate::runtime::spawn(local_proxy::restart_local_proxy(cfg, enable_system_proxy)).await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = None;
                 match result {
@@ -1121,7 +1127,7 @@ impl ConnectionModalView {
                         .xsmall()
                         .ghost()
                         .w_full()
-                        .label("⚙ 偏好设置（系统代理、托盘、自启…）")
+                        .label("⚙ 设置（系统代理、自启、字体…）")
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(ConnectionModalEvent::OpenPreferences))),
                 ),
             )
@@ -1564,7 +1570,7 @@ impl ConnectionModalView {
                             .child(form_row("密码", Input::new(&self.pass_input).small().mask_toggle())),
                     ),
             )
-            .child(hint(format!("密码保存在{password_store}，可在偏好设置中更改"), muted))
+            .child(hint(format!("密码保存在{password_store}，可在设置中更改"), muted))
             .child(crate::ui::pref_switch_row(
                 "accept-invalid-certs",
                 "允许自签 HTTPS 证书",

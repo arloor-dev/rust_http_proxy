@@ -4900,6 +4900,7 @@ dependencies = [
  "image",
  "keyring",
  "log",
+ "objc2-app-kit 0.3.2",
  "rcgen",
  "regex",
  "reqwest",

@@ -253,11 +253,13 @@ fn take_and_shutdown() -> Option<watch::Receiver<bool>> {
 }
 
 /// Restart the embedded proxy with `cfg`, waiting for the old listener to release its port first.
-/// A system proxy takeover is carried over to the new listen address instead of being restored.
-pub async fn restart_local_proxy(cfg: LocalProxyConfig) -> Result<ActiveConnection> {
-    let keep_system_proxy = active_host_port()
-        .zip(crate::system_proxy::active_target())
-        .is_some_and(|((host, port), target)| target == format!("{host}:{port}"));
+/// Enables system proxy on the new listen address when `enable_system_proxy` is set or when a
+/// system proxy takeover was active on the previous listen address.
+pub async fn restart_local_proxy(cfg: LocalProxyConfig, enable_system_proxy: bool) -> Result<ActiveConnection> {
+    let keep_system_proxy = enable_system_proxy
+        || active_host_port()
+            .zip(crate::system_proxy::active_target())
+            .is_some_and(|((host, port), target)| target == format!("{host}:{port}"));
     if let Some(mut stopped) = take_and_shutdown() {
         tokio::time::timeout(STOP_WAIT_TIMEOUT, stopped.wait_for(|done| *done))
             .await
@@ -340,7 +342,7 @@ mod tests {
             ..cfg.clone()
         };
         crate::runtime::runtime()
-            .block_on(restart_local_proxy(next.clone()))
+            .block_on(restart_local_proxy(next.clone(), false))
             .unwrap();
 
         // The old instance has fully exited by now; it must not have cleared the new slot.

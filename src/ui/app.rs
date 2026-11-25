@@ -398,6 +398,20 @@ impl MitmDesktopApp {
         self.open_preferences_modal(window, cx);
     }
 
+    pub fn sync_config_from_shell(&mut self, cfg: AppConfig, cx: &mut Context<Self>) {
+        self.config = cfg.clone();
+        if let Some(ActiveModal::Preferences { view, .. }) = &self.modal {
+            view.update(cx, |v, cx| v.sync_config(cfg, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn refresh_preferences_from_shell(&mut self, cx: &mut Context<Self>) {
+        if let Some(ActiveModal::Preferences { view, .. }) = &self.modal {
+            view.update(cx, |_, cx| cx.notify());
+        }
+    }
+
     pub fn refresh_from_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_meta(window, cx);
         self.refresh_records(cx);
@@ -448,17 +462,21 @@ impl MitmDesktopApp {
     }
 
     pub fn notify_system_proxy_result(
-        &mut self, result: anyhow::Result<bool>, _window: &mut Window, cx: &mut Context<Self>,
+        &mut self, result: anyhow::Result<system_proxy::SystemProxyState>, _window: &mut Window, cx: &mut Context<Self>,
     ) {
         match result {
-            Ok(true) => {
+            Ok(system_proxy::SystemProxyState::Active) => {
                 let target = system_proxy::active_target().unwrap_or_default();
                 self.error = None;
                 self.show_toast(format!("已接管系统代理 ({target})"), cx);
             }
-            Ok(false) => {
+            Ok(system_proxy::SystemProxyState::Inactive) => {
                 self.error = None;
-                self.show_toast("已还原系统代理设置".to_owned(), cx);
+                self.show_toast("已开启接管系统代理（启动内置代理后将自动生效）".to_owned(), cx);
+            }
+            Ok(system_proxy::SystemProxyState::Off) => {
+                self.error = None;
+                self.show_toast("已关闭并还原系统代理设置".to_owned(), cx);
             }
             Err(err) => {
                 self.error = Some(err.to_string());
@@ -2093,7 +2111,7 @@ impl MitmDesktopApp {
                             .xsmall()
                             .ghost()
                             .label("⚙")
-                            .tooltip("偏好设置")
+                            .tooltip("设置")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_preferences_modal(window, cx);
                             })),
@@ -2587,9 +2605,9 @@ impl MitmDesktopApp {
                             "远程服务端需通过 --mitm-ca-cert 与 --mitm-ca-key 配置 CA 后重启，MITM 解密与明文抓取才会生效"
                         }
                     } else if cfg!(target_os = "macos") {
-                        "命中目标的 HTTPS 请求会实时出现在这里（可在菜单栏或按 ⌘, 管理本地与远程代理）"
+                        "命中目标的 HTTPS 请求会实时出现在这里（可在左上角连接按钮或菜单栏「连接…」管理本地与远程代理）"
                     } else {
-                        "命中目标的 HTTPS 请求会实时出现在这里（可在系统托盘或按 Ctrl+, 管理本地与远程代理）"
+                        "命中目标的 HTTPS 请求会实时出现在这里（可在左上角连接按钮或系统托盘「连接…」管理本地与远程代理）"
                     }))
                     .into_any_element()
             } else {

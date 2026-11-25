@@ -51,6 +51,11 @@ impl PreferencesView {
         }
     }
 
+    pub fn sync_config(&mut self, config: AppConfig, cx: &mut Context<Self>) {
+        self.config = config;
+        cx.notify();
+    }
+
     fn save(&mut self, cx: &mut Context<Self>) {
         match profiles::save_config(&self.config) {
             Ok(()) => {
@@ -66,15 +71,21 @@ impl PreferencesView {
         cx.notify();
     }
 
-    fn toggle_system_proxy(&mut self, cx: &mut Context<Self>) {
-        match shell::toggle_system_proxy(self.remote_origin.as_deref()) {
-            Ok(true) => {
+    fn set_system_proxy(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        match shell::set_system_proxy_enabled(enabled, self.remote_origin.as_deref()) {
+            Ok((state, cfg)) => {
+                self.config = cfg;
                 self.error = None;
-                self.notice = Some(format!("已接管系统代理（{}）", system_proxy::active_target().unwrap_or_default()));
-            }
-            Ok(false) => {
-                self.error = None;
-                self.notice = Some("已还原系统代理设置".to_owned());
+                self.notice = Some(match state {
+                    system_proxy::SystemProxyState::Active => {
+                        format!("已接管系统代理（{}）", system_proxy::active_target().unwrap_or_default())
+                    }
+                    system_proxy::SystemProxyState::Inactive => {
+                        "已开启接管系统代理，启动内置代理后将自动生效".to_owned()
+                    }
+                    system_proxy::SystemProxyState::Off => "已关闭并还原系统代理设置".to_owned(),
+                });
+                cx.emit(PreferencesEvent::ConfigUpdated(Box::new(self.config.clone())));
             }
             Err(err) => {
                 self.notice = None;
@@ -176,7 +187,7 @@ fn font_area_text(area: FontArea) -> (&'static str, &'static str) {
         FontArea::Sidebar => ("左侧边栏", "解密域名后缀与 URL 分类"),
         FontArea::Records => ("请求列表", "筛选栏、请求表格与分页，行高与列宽随字号同步调整"),
         FontArea::Detail => ("请求详情", "Headers、Body 预览与代码视图"),
-        FontArea::Dialogs => ("弹窗与提示", "偏好设置、连接管理、Stub 规则等弹窗及右下角提示"),
+        FontArea::Dialogs => ("弹窗与提示", "设置、连接管理、Stub 规则等弹窗及右下角提示"),
     }
 }
 
@@ -200,6 +211,25 @@ impl Render for PreferencesView {
             "关闭时保存在当前用户 AppData 下的本地凭据文件。切换后已保存的密码不会自动迁移"
         } else {
             "关闭时保存在仅当前用户可读的 0600 本地文件（未签名构建不会反复弹出钥匙串授权）。切换后已保存的密码不会自动迁移"
+        };
+
+        let sys_proxy_state = shell::system_proxy_state(&self.config);
+        let sys_proxy_hint = match sys_proxy_state {
+            system_proxy::SystemProxyState::Active => format!(
+                "当前已生效（{}）；停止内置代理或退出应用时自动还原，下次启动内置代理时自动重新接管",
+                system_proxy::active_target().unwrap_or_default()
+            ),
+            system_proxy::SystemProxyState::Inactive => {
+                if crate::local_proxy::status().running {
+                    "已开启但当前未生效（系统代理已被其他程序修改）；可在菜单栏点击「− 接管系统代理」重新接管"
+                        .to_owned()
+                } else {
+                    "已开启但当前未生效（内置代理未启动）；启动内置代理后将自动接管".to_owned()
+                }
+            }
+            system_proxy::SystemProxyState::Off => {
+                "开启后在内置代理运行时自动接管，停止内置代理或退出应用时自动还原原配置，避免断网".to_owned()
+            }
         };
 
         div()
@@ -232,12 +262,7 @@ impl Render for PreferencesView {
                     .py(px(12.))
                     .border_b_1()
                     .border_color(border)
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("偏好设置"),
-                    )
+                    .child(div().text_base().font_weight(gpui::FontWeight::SEMIBOLD).child("设置"))
                     .child(
                         Button::new("prefs-close")
                             .ghost()
@@ -278,41 +303,16 @@ impl Render for PreferencesView {
                     .flex()
                     .flex_col()
                     .gap(px(14.))
-                    .child(
-                        pref_section("系统代理", border)
-                            .child(pref_switch_row(
-                                "pref-sys-proxy",
-                                "接管操作系统 HTTP/HTTPS 代理",
-                                "开启前保存原代理配置，停止内置代理或退出应用时自动还原，避免断网",
-                                system_proxy::is_enabled(),
-                                muted,
-                                cx.listener(|this, _, _, cx| this.toggle_system_proxy(cx)),
-                            ))
-                            .child(pref_switch_row(
-                                "pref-auto-sys-proxy",
-                                "自动启动内置代理后同时接管系统代理",
-                                "仅在下方「打开应用时自动启动内置代理」开启时生效",
-                                self.config.auto_enable_system_proxy,
-                                muted,
-                                cx.listener(|this, checked, _, cx| {
-                                    this.config.auto_enable_system_proxy = *checked;
-                                    this.save(cx);
-                                }),
-                            )),
-                    )
+                    .child(pref_section("系统代理", border).child(pref_switch_row(
+                        "pref-sys-proxy",
+                        "接管操作系统 HTTP/HTTPS 代理",
+                        sys_proxy_hint,
+                        self.config.system_proxy_enabled,
+                        muted,
+                        cx.listener(|this, checked, _, cx| this.set_system_proxy(*checked, cx)),
+                    )))
                     .child(
                         pref_section("启动与常驻", border)
-                            .child(pref_switch_row(
-                                "pref-autostart-lp",
-                                "打开应用时自动启动内置代理",
-                                "无需每次手动启动，打开应用即可抓包",
-                                self.config.auto_start_local_proxy,
-                                muted,
-                                cx.listener(|this, checked, _, cx| {
-                                    this.config.auto_start_local_proxy = *checked;
-                                    this.save(cx);
-                                }),
-                            ))
                             .child(pref_switch_row(
                                 "pref-login-autostart",
                                 format!("登录系统时自动启动（静默驻留{tray_word}）"),
@@ -326,29 +326,16 @@ impl Render for PreferencesView {
                                 cx.listener(|this, checked, _, cx| this.set_login_autostart(*checked, cx)),
                             ))
                             .child(pref_switch_row(
-                                "pref-close-tray",
-                                format!("关闭窗口时驻留{tray_word}"),
-                                "点击窗口关闭按钮不退出程序，内置代理继续在后台运行",
-                                self.config.close_to_tray,
+                                "pref-autostart-lp",
+                                "打开应用时自动启动内置代理",
+                                "无需每次手动启动，打开应用即可抓包",
+                                self.config.auto_start_local_proxy,
                                 muted,
                                 cx.listener(|this, checked, _, cx| {
-                                    this.config.close_to_tray = *checked;
+                                    this.config.auto_start_local_proxy = *checked;
                                     this.save(cx);
                                 }),
-                            ))
-                            .children(cfg!(target_os = "macos").then(|| {
-                                pref_switch_row(
-                                    "pref-hide-dock",
-                                    "隐藏窗口时隐藏 Dock 图标",
-                                    "仅保留顶部菜单栏图标，点击图标可随时重新打开主窗口",
-                                    self.config.hide_dock_when_closed,
-                                    muted,
-                                    cx.listener(|this, checked, _, cx| {
-                                        this.config.hide_dock_when_closed = *checked;
-                                        this.save(cx);
-                                    }),
-                                )
-                            })),
+                            )),
                     )
                     .child(pref_section("凭据", border).child(pref_switch_row(
                         "pref-use-keychain",

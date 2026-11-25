@@ -149,13 +149,11 @@ pub struct AppConfig {
     #[serde(default)]
     pub dark_mode: bool,
     #[serde(default = "default_true")]
-    pub close_to_tray: bool,
-    #[serde(default = "default_true")]
-    pub hide_dock_when_closed: bool,
-    #[serde(default = "default_true")]
     pub auto_start_local_proxy: bool,
-    #[serde(default)]
-    pub auto_enable_system_proxy: bool,
+    /// Persistent preference for "接管系统代理": whenever the built-in proxy starts, it
+    /// automatically takes over the OS system proxy, and restores it on stop/exit.
+    #[serde(default, alias = "auto_enable_system_proxy")]
+    pub system_proxy_enabled: bool,
     #[serde(default)]
     pub use_system_keychain: bool,
     #[serde(default)]
@@ -170,10 +168,8 @@ impl Default for AppConfig {
             use_local_proxy: true,
             local_proxy: LocalProxyConfig::default(),
             dark_mode: false,
-            close_to_tray: true,
-            hide_dock_when_closed: true,
             auto_start_local_proxy: true,
-            auto_enable_system_proxy: false,
+            system_proxy_enabled: false,
             use_system_keychain: false,
             font_scales: FontScales::default(),
         }
@@ -604,5 +600,15 @@ mod tests {
         assert!(changed);
         assert!(cfg.profiles.is_empty());
         assert!(cfg.active_profile_id.is_empty());
+    }
+
+    #[test]
+    fn system_proxy_enabled_reads_legacy_auto_enable_field() {
+        let cfg: AppConfig = serde_json::from_str(
+            r#"{"active_profile_id":"","profiles":[],"auto_start_local_proxy":false,"auto_enable_system_proxy":true}"#,
+        )
+        .unwrap();
+        assert!(!cfg.auto_start_local_proxy);
+        assert!(cfg.system_proxy_enabled);
     }
 }

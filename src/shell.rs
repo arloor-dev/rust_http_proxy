@@ -14,8 +14,8 @@ use rust_http_proxy::mitm_embedded::MitmSettingsPatch;
 
 use crate::local_proxy;
 use crate::native_os;
-use crate::profiles;
-use crate::system_proxy;
+use crate::profiles::{self, AppConfig};
+use crate::system_proxy::{self, SystemProxyState};
 use crate::tray::{TrayAction, TrayController, TraySnapshot};
 use crate::ui::app::MitmDesktopApp;
 
@@ -50,7 +50,7 @@ fn default_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-q", HideToTray, None),
         KeyBinding::new("cmd-m", MinimizeWindow, None),
         KeyBinding::new("ctrl-cmd-f", ToggleFullscreen, None),
-        KeyBinding::new("cmd-,", OpenConnections, None),
+        KeyBinding::new("cmd-,", OpenPreferences, None),
         KeyBinding::new("cmd-r", RefreshView, None),
         KeyBinding::new("f5", RefreshView, None),
         KeyBinding::new("cmd-f", FocusSearch, None),
@@ -68,7 +68,7 @@ fn default_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-q", QuitApp, None),
         KeyBinding::new("ctrl-w", HideToTray, None),
         KeyBinding::new("f11", ToggleFullscreen, None),
-        KeyBinding::new("ctrl-,", OpenConnections, None),
+        KeyBinding::new("ctrl-,", OpenPreferences, None),
         KeyBinding::new("ctrl-r", RefreshView, None),
         KeyBinding::new("f5", RefreshView, None),
         KeyBinding::new("ctrl-f", FocusSearch, None),
@@ -195,7 +195,7 @@ fn app_menus() -> Vec<Menu> {
         Menu::new("MITM Desktop").items([
             MenuItem::action("打开主窗口", ShowMainWindow),
             MenuItem::action("连接…", OpenConnections),
-            MenuItem::action("偏好设置…", OpenPreferences),
+            MenuItem::action("设置…", OpenPreferences),
             MenuItem::separator(),
             #[cfg(target_os = "macos")]
             MenuItem::action("隐藏 MITM Desktop", HideApp),
@@ -234,10 +234,21 @@ fn app_menus() -> Vec<Menu> {
     ]
 }
 
+pub fn system_proxy_state(cfg: &AppConfig) -> SystemProxyState {
+    if !cfg.system_proxy_enabled {
+        SystemProxyState::Off
+    } else if system_proxy::is_effective() {
+        SystemProxyState::Active
+    } else {
+        SystemProxyState::Inactive
+    }
+}
+
 pub fn build_tray_snapshot(cx: &App) -> TraySnapshot {
     let lp = local_proxy::status();
-    let sys_enabled = system_proxy::is_enabled();
     let autostart = native_os::is_autostart_enabled();
+    let cfg = profiles::load_config();
+    let sys_state = system_proxy_state(&cfg);
 
     // Never call `entity.read(cx)` here: `sync_tray` may be invoked from inside an active
     // `MitmDesktopApp` mutable update, which would trigger GPUI's `double_lease_panic`.
@@ -251,13 +262,19 @@ pub fn build_tray_snapshot(cx: &App) -> TraySnapshot {
     };
 
     let status_line = if lp.running {
-        if sys_enabled {
-            format!("● 内置代理 {}（系统代理已接管）", lp.listen_addr)
-        } else {
-            format!("● 内置代理 {}", lp.listen_addr)
+        match sys_state {
+            SystemProxyState::Active => format!("● 内置代理 {}（系统代理已接管）", lp.listen_addr),
+            SystemProxyState::Inactive => format!("● 内置代理 {}（系统代理未生效）", lp.listen_addr),
+            SystemProxyState::Off => format!("● 内置代理 {}", lp.listen_addr),
         }
     } else if !conn_origin.is_empty() {
-        format!("○ 远程连接 {conn_origin}")
+        match sys_state {
+            SystemProxyState::Active => format!("○ 远程连接 {conn_origin}（系统代理已接管）"),
+            SystemProxyState::Inactive => format!("○ 远程连接 {conn_origin}（系统代理未生效）"),
+            SystemProxyState::Off => format!("○ 远程连接 {conn_origin}"),
+        }
+    } else if sys_state == SystemProxyState::Inactive {
+        "○ 内置代理未启动（系统代理未生效）".to_owned()
     } else {
         "○ 内置代理未启动".to_owned()
     };
@@ -266,9 +283,10 @@ pub fn build_tray_snapshot(cx: &App) -> TraySnapshot {
         status_line,
         capture_enabled,
         capture_locked,
-        system_proxy_enabled: sys_enabled,
+        system_proxy_state: sys_state,
         local_proxy_running: lp.running,
         autostart_enabled: autostart,
+        auto_start_local_proxy: cfg.auto_start_local_proxy,
     }
 }
 
@@ -340,11 +358,6 @@ pub fn show_main_window(cx: &mut App) {
             if quitting {
                 return true;
             }
-            let close_to_tray = profiles::load_config().close_to_tray;
-            if !close_to_tray {
-                request_quit(cx);
-                return true;
-            }
             hide_to_tray(window, cx)
         });
         let view = cx.new(|cx| MitmDesktopApp::new(window, cx));
@@ -366,12 +379,6 @@ pub fn show_main_window(cx: &mut App) {
 
 /// Handle `Cmd+W` / `Ctrl+W` consistently with clicking the window close button.
 fn handle_close_window_shortcut(cx: &mut App) {
-    let close_to_tray = profiles::load_config().close_to_tray;
-    if !close_to_tray {
-        request_quit(cx);
-        return;
-    }
-
     #[cfg(target_os = "macos")]
     {
         let handle = cx.try_global::<AppShellGlobal>().and_then(|s| s.main_window);
@@ -412,16 +419,11 @@ fn handle_close_window_shortcut(cx: &mut App) {
 #[cfg(target_os = "macos")]
 fn hide_to_tray_macos(cx: &mut App) {
     cx.hide();
-    if profiles::load_config().hide_dock_when_closed {
-        cx.set_activation_policy(ActivationPolicy::Accessory);
-    }
+    cx.set_activation_policy(ActivationPolicy::Accessory);
 }
 
 #[cfg(target_os = "macos")]
 fn schedule_hide_dock_after_fullscreen_close(cx: &mut App) {
-    if !profiles::load_config().hide_dock_when_closed {
-        return;
-    }
     cx.spawn(async move |cx| {
         let _ = crate::runtime::spawn(async {
             tokio::time::sleep(std::time::Duration::from_millis(650)).await;
@@ -511,28 +513,88 @@ pub fn show_and_open_stub_rules(cx: &mut App) {
     show_and_update_app(cx, |this, window, cx| this.open_stub_rules_from_shell(window, cx));
 }
 
-pub fn toggle_system_proxy(preferred_origin: Option<&str>) -> anyhow::Result<bool> {
-    if system_proxy::is_enabled() {
+fn active_proxy_target(preferred_origin: Option<&str>) -> Option<(String, u16)> {
+    if let Some(hp) = local_proxy::active_host_port() {
+        return Some(hp);
+    }
+    preferred_origin.and_then(|origin| {
+        let parsed = url::Url::parse(origin).ok()?;
+        let h = parsed.host_str()?;
+        let p = parsed.port_or_known_default()?;
+        Some((h.to_owned(), p))
+    })
+}
+
+/// Apply or disable the persistent "接管系统代理" setting.
+/// - From `Active`: disables the preference and restores OS system proxy -> `Off`.
+/// - From `Inactive`: if an active proxy target is running (e.g. OS proxy was overwritten by
+///   another app), re-applies takeover -> `Active`; otherwise turns the preference off -> `Off`.
+/// - From `Off`: enables the preference and applies immediately if a proxy target is running
+///   (`Active`), or keeps it pending (`Inactive`) until the built-in proxy starts.
+pub fn toggle_system_proxy(preferred_origin: Option<&str>) -> anyhow::Result<(SystemProxyState, AppConfig)> {
+    let _ = system_proxy::refresh_os_effective();
+    let mut cfg = profiles::load_config();
+    let current = system_proxy_state(&cfg);
+    let target = active_proxy_target(preferred_origin);
+
+    match current {
+        SystemProxyState::Active => {
+            system_proxy::disable()?;
+            cfg.system_proxy_enabled = false;
+            profiles::save_config(&cfg)?;
+            Ok((SystemProxyState::Off, cfg))
+        }
+        SystemProxyState::Inactive => {
+            if let Some((host, port)) = target {
+                system_proxy::enable(&host, port)?;
+                Ok((SystemProxyState::Active, cfg))
+            } else {
+                let _ = system_proxy::disable();
+                cfg.system_proxy_enabled = false;
+                profiles::save_config(&cfg)?;
+                Ok((SystemProxyState::Off, cfg))
+            }
+        }
+        SystemProxyState::Off => {
+            cfg.system_proxy_enabled = true;
+            profiles::save_config(&cfg)?;
+            if let Some((host, port)) = target {
+                system_proxy::enable(&host, port)?;
+                Ok((SystemProxyState::Active, cfg))
+            } else {
+                Ok((SystemProxyState::Inactive, cfg))
+            }
+        }
+    }
+}
+
+/// Explicitly set the persistent "接管系统代理" switch (used by the Preferences toggle).
+pub fn set_system_proxy_enabled(
+    enabled: bool, preferred_origin: Option<&str>,
+) -> anyhow::Result<(SystemProxyState, AppConfig)> {
+    let _ = system_proxy::refresh_os_effective();
+    let mut cfg = profiles::load_config();
+    cfg.system_proxy_enabled = enabled;
+    profiles::save_config(&cfg)?;
+
+    if !enabled {
         system_proxy::disable()?;
-        return Ok(false);
+        return Ok((SystemProxyState::Off, cfg));
     }
 
-    let (host, port) = if let Some(hp) = local_proxy::active_host_port() {
-        hp
-    } else if let Some(origin) = preferred_origin
-        && let Ok(parsed) = url::Url::parse(origin)
-        && let Some(h) = parsed.host_str()
-        && let Some(p) = parsed.port_or_known_default()
-    {
-        (h.to_owned(), p)
+    if let Some((host, port)) = active_proxy_target(preferred_origin) {
+        system_proxy::enable(&host, port)?;
+        Ok((SystemProxyState::Active, cfg))
     } else {
-        let cfg = profiles::load_config();
-        let _ = local_proxy::start_local_proxy(&cfg.local_proxy)?;
-        local_proxy::active_host_port().ok_or_else(|| anyhow::anyhow!("无法确定代理监听地址"))?
-    };
+        Ok((SystemProxyState::Inactive, cfg))
+    }
+}
 
-    system_proxy::enable(&host, port)?;
-    Ok(true)
+pub fn notify_system_proxy_drift(cx: &mut App) {
+    notify_open_app(cx, |this, _, cx| {
+        this.refresh_preferences_from_shell(cx);
+    });
+    sync_tray(cx);
 }
 
 pub fn request_quit(cx: &mut App) {
@@ -598,16 +660,18 @@ pub fn handle_tray_action(action: TrayAction, cx: &mut App) {
                 .map(|g| g.mirror.origin.clone())
                 .filter(|s| !s.is_empty());
             let result = toggle_system_proxy(preferred.as_deref());
-            if let Some((win, app)) = cx.try_global::<AppShellGlobal>().and_then(|s| {
-                let win = s.main_window?;
-                let app = s.app_entity.as_ref()?.upgrade()?;
-                Some((win, app))
-            }) {
-                let _ = win.update(cx, |_, window, cx| {
-                    app.update(cx, |this, cx| {
-                        this.notify_system_proxy_result(result, window, cx);
+            match result {
+                Ok((state, cfg)) => {
+                    notify_open_app(cx, move |this, window, cx| {
+                        this.sync_config_from_shell(cfg, cx);
+                        this.notify_system_proxy_result(Ok(state), window, cx);
                     });
-                });
+                }
+                Err(err) => {
+                    notify_open_app(cx, move |this, window, cx| {
+                        this.notify_system_proxy_result(Err(err), window, cx);
+                    });
+                }
             }
             sync_tray(cx);
         }
@@ -618,29 +682,54 @@ pub fn handle_tray_action(action: TrayAction, cx: &mut App) {
                 local_proxy::stop_local_proxy();
                 Ok(None)
             } else {
-                local_proxy::start_local_proxy(&cfg.local_proxy).map(Some)
+                local_proxy::start_local_proxy(&cfg.local_proxy).map(|conn| {
+                    if cfg.system_proxy_enabled
+                        && let Some((host, port)) = local_proxy::active_host_port()
+                    {
+                        let _ = system_proxy::enable(&host, port);
+                    }
+                    Some(conn)
+                })
             };
-            if let Some((win, app)) = cx.try_global::<AppShellGlobal>().and_then(|s| {
-                let win = s.main_window?;
-                let app = s.app_entity.as_ref()?.upgrade()?;
-                Some((win, app))
-            }) {
-                let _ = win.update(cx, |_, window, cx| {
-                    app.update(cx, |this, cx| {
-                        this.notify_local_proxy_toggle(result, window, cx);
-                    });
-                });
-            }
+            notify_open_app(cx, move |this, window, cx| {
+                this.notify_local_proxy_toggle(result, window, cx);
+                this.refresh_preferences_from_shell(cx);
+            });
             sync_tray(cx);
         }
         TrayAction::ToggleAutostart => {
             let next = !native_os::is_autostart_enabled();
             let _ = native_os::set_autostart(next);
+            notify_open_app(cx, |this, _, cx| {
+                this.refresh_preferences_from_shell(cx);
+            });
+            sync_tray(cx);
+        }
+        TrayAction::ToggleAutoStartLocalProxy => {
+            let mut cfg = profiles::load_config();
+            cfg.auto_start_local_proxy = !cfg.auto_start_local_proxy;
+            if profiles::save_config(&cfg).is_ok() {
+                notify_open_app(cx, move |this, _, cx| {
+                    this.sync_config_from_shell(cfg, cx);
+                });
+            }
             sync_tray(cx);
         }
         TrayAction::Quit => {
             request_quit(cx);
         }
+    }
+}
+
+fn notify_open_app(cx: &mut App, f: impl FnOnce(&mut MitmDesktopApp, &mut Window, &mut gpui::Context<MitmDesktopApp>)) {
+    if let Some((win, app)) = cx.try_global::<AppShellGlobal>().and_then(|s| {
+        let win = s.main_window?;
+        let app = s.app_entity.as_ref()?.upgrade()?;
+        Some((win, app))
+    }) {
+        let _ = win.update(cx, |_, window, cx| {
+            app.update(cx, |this, cx| f(this, window, cx));
+        });
     }
 }
 
@@ -667,6 +756,11 @@ mod tests {
                 "expected '{key}' shortcut without Shift modifier"
             );
         }
+        let comma = bindings
+            .iter()
+            .find(|b| b.keystrokes().len() == 1 && b.keystrokes()[0].key() == ",")
+            .expect("expected comma shortcut binding");
+        assert!(comma.action().partial_eq(&OpenPreferences), "Cmd/Ctrl+, should open Settings (OpenPreferences)");
     }
 
     #[cfg(target_os = "macos")]

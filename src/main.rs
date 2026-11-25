@@ -51,7 +51,7 @@ fn main() {
 
     if config.auto_start_local_proxy
         && local_proxy::start_local_proxy(&config.local_proxy).is_ok()
-        && config.auto_enable_system_proxy
+        && config.system_proxy_enabled
         && let Some((host, port)) = local_proxy::active_host_port()
     {
         let _ = system_proxy::enable(&host, port);
@@ -110,14 +110,43 @@ fn main() {
 
         if background_launch {
             #[cfg(target_os = "macos")]
-            if config.hide_dock_when_closed {
-                cx.set_activation_policy(ActivationPolicy::Accessory);
-            }
+            cx.set_activation_policy(ActivationPolicy::Accessory);
             shell::sync_tray(cx);
         } else {
             shell::show_main_window(cx);
         }
+
+        start_system_proxy_watcher(cx);
     });
+}
+
+/// Periodically checks whether an active OS system proxy takeover was changed externally
+/// (e.g. by Surge or System Settings) so the tray `✓`/`−` indicator stays accurate.
+fn start_system_proxy_watcher(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        loop {
+            let _ = crate::runtime::spawn(async {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            })
+            .await;
+            if !system_proxy::is_enabled() {
+                continue;
+            }
+            let changed = crate::runtime::spawn(async {
+                tokio::task::spawn_blocking(system_proxy::refresh_os_effective)
+                    .await
+                    .unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false);
+            if changed {
+                cx.update(|cx| {
+                    shell::notify_system_proxy_drift(cx);
+                });
+            }
+        }
+    })
+    .detach();
 }
 
 /// Pump requests from a background channel into the GPUI main thread as tray actions.
