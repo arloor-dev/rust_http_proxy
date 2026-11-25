@@ -6,6 +6,7 @@ use gpui::{
     Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::ActiveTheme as _;
+use gpui_component::Disableable as _;
 use gpui_component::Sizable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -15,8 +16,8 @@ use crate::client::MitmClient;
 use crate::local_proxy::{self, LocalProxyStatus};
 use crate::native_os;
 use crate::profiles::{self, ActiveConnection, AppConfig, ConnectionProfile, LocalProxyConfig, normalize_origin};
-use crate::ui::form_row;
 use crate::ui::scaled::{modal_max_size, rpx};
+use crate::ui::{form_row, status_colors};
 
 #[derive(Clone, Debug)]
 pub enum ConnectionModalEvent {
@@ -33,12 +34,30 @@ enum Selection {
     Profile(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BusyAction {
+    RestartLocal,
+    TrustLocalCa,
+    TestRemote,
+    TrustRemoteCa,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NoticeTone {
+    Success,
+    Warning,
+}
+
 pub struct ConnectionModalView {
     focus_handle: FocusHandle,
     config: AppConfig,
     selection: Selection,
     /// Whether the main window is currently attached to the embedded proxy.
     connected_embedded: bool,
+    /// Known CA availability for the currently active remote connection (passed from main window).
+    active_remote_ca_available: Option<bool>,
+    /// Known or probed CA availability for the currently selected remote profile draft.
+    remote_ca_available: Option<bool>,
     // Remote connection editor
     name_input: Entity<InputState>,
     origin_input: Entity<InputState>,
@@ -58,9 +77,9 @@ pub struct ConnectionModalView {
     lp_force_dump: bool,
     show_advanced: bool,
     // Status / feedback
-    busy: bool,
+    busy: Option<BusyAction>,
     error: Option<String>,
-    notice: Option<String>,
+    notice: Option<(NoticeTone, String)>,
     _subs: Vec<Subscription>,
 }
 
@@ -83,7 +102,10 @@ fn text_input(
 }
 
 impl ConnectionModalView {
-    pub fn new(config: AppConfig, connected_embedded: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        config: AppConfig, connected_embedded: bool, active_ca_available: Option<bool>, force_local: bool,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) -> Self {
         let name_input = text_input(window, cx, "例如：开发机", String::new());
         let origin_input = text_input(window, cx, "https://127.0.0.1:444 或 http://127.0.0.1:7788", String::new());
         let user_input = text_input(window, cx, "MITM 管理用户名", String::new());
@@ -105,7 +127,7 @@ impl ConnectionModalView {
         let lp_suffixes = text_input(window, cx, "逗号分隔，如 example.com, api.test.local", lp.domain_suffixes);
 
         // Re-render on edits so the "needs restart" hint and CA status stay current.
-        let subs = [
+        let mut subs: Vec<Subscription> = [
             &lp_host,
             &lp_port,
             &lp_user,
@@ -125,11 +147,22 @@ impl ConnectionModalView {
         })
         .collect();
 
-        let selection = if connected_embedded {
+        // Editing remote connection target/credentials invalidates previously probed CA state.
+        for input in [&origin_input, &user_input, &pass_input] {
+            subs.push(cx.subscribe(input, |this, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) && this.remote_ca_available.is_some() {
+                    this.remote_ca_available = None;
+                    cx.notify();
+                }
+            }));
+        }
+
+        let selection = if force_local || connected_embedded {
             Selection::Local
         } else {
             Selection::Profile(config.active_profile_id.clone())
         };
+        let active_remote_ca_available = (!connected_embedded).then_some(active_ca_available).flatten();
 
         let mut this = Self {
             focus_handle: cx.focus_handle(),
@@ -137,6 +170,8 @@ impl ConnectionModalView {
             config,
             selection: Selection::Local,
             connected_embedded,
+            active_remote_ca_available,
+            remote_ca_available: None,
             name_input,
             origin_input,
             user_input,
@@ -152,7 +187,7 @@ impl ConnectionModalView {
             lp_db_file,
             lp_suffixes,
             show_advanced: false,
-            busy: false,
+            busy: None,
             error: None,
             notice: None,
             _subs: subs,
@@ -190,6 +225,13 @@ impl ConnectionModalView {
         self.user_input
             .update(cx, |s, cx| s.set_value(profile.username.clone(), window, cx));
         self.pass_input.update(cx, |s, cx| s.set_value(password, window, cx));
+        // Set after `set_value` so the InputEvent::Change subscriptions do not clear it immediately.
+        let is_active_remote = !self.connected_embedded && profile.id == self.config.active_profile_id;
+        self.remote_ca_available = if is_active_remote {
+            self.active_remote_ca_available
+        } else {
+            None
+        };
         self.clear_feedback();
         cx.notify();
     }
@@ -261,6 +303,9 @@ impl ConnectionModalView {
     }
 
     fn test_connection(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
         let (profile, password) = match self.read_profile_draft(cx) {
             Ok(v) => v,
             Err(err) => {
@@ -277,9 +322,9 @@ impl ConnectionModalView {
             accept_invalid_certs: profile.accept_invalid_certs,
             embedded: None,
         };
-        self.busy = true;
+        self.busy = Some(BusyAction::TestRemote);
         self.error = None;
-        self.notice = Some("正在测试连接…".to_owned());
+        self.notice = Some((NoticeTone::Success, "正在测试连接…".to_owned()));
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -290,23 +335,91 @@ impl ConnectionModalView {
             .await;
 
             let _ = this.update(cx, |this, cx| {
-                this.busy = false;
+                this.busy = None;
                 match result {
                     Ok(Ok(settings)) => {
+                        this.remote_ca_available = Some(settings.ca_available);
                         this.error = None;
-                        this.notice = Some(format!(
-                            "连接成功！CA: {} · 明文抓取: {}",
-                            if settings.ca_available { "可用" } else { "未配置" },
-                            if settings.capture_enabled {
-                                "已开启"
-                            } else {
-                                "已关闭"
-                            }
-                        ));
+                        let capture_label = if settings.capture_enabled {
+                            "已开启"
+                        } else {
+                            "已关闭"
+                        };
+                        if settings.ca_available {
+                            this.notice = Some((
+                                NoticeTone::Success,
+                                format!("连接成功！CA: 可用 · 明文抓取: {capture_label}"),
+                            ));
+                        } else {
+                            this.notice = Some((
+                                NoticeTone::Warning,
+                                format!(
+                                    "连接成功，但服务端未配置 MITM CA，无法进行 HTTPS 解密（需配置 --mitm-ca-cert 与 --mitm-ca-key 后重启）· 明文抓取: {capture_label}"
+                                ),
+                            ));
+                        }
                     }
                     Ok(Err(err)) | Err(err) => {
                         this.notice = None;
                         this.error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn trust_remote_ca(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let (profile, password) = match self.read_profile_draft(cx) {
+            Ok(v) => v,
+            Err(err) => {
+                self.error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        let conn = ActiveConnection {
+            name: profile.name,
+            origin: profile.origin,
+            username: profile.username,
+            password,
+            accept_invalid_certs: profile.accept_invalid_certs,
+            embedded: None,
+        };
+        self.busy = Some(BusyAction::TrustRemoteCa);
+        self.error = None;
+        self.notice = Some((NoticeTone::Success, "正在从远程服务拉取 CA 并唤起系统信任授权…".to_owned()));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = crate::runtime::spawn(async move {
+                let client = MitmClient::from_connection(&conn)?;
+                let pem = client.download_ca_pem_string().await?;
+                tokio::task::spawn_blocking(move || native_os::trust_ca_pem(&pem))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e}"))?
+            })
+            .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.busy = None;
+                match result {
+                    Ok(Ok(msg)) => {
+                        this.remote_ca_available = Some(true);
+                        this.error = None;
+                        this.notice = Some((NoticeTone::Success, msg));
+                    }
+                    Ok(Err(err)) | Err(err) => {
+                        let msg = err.to_string();
+                        if msg.contains("未配置 MITM CA") {
+                            this.remote_ca_available = Some(false);
+                        }
+                        this.notice = None;
+                        this.error = Some(msg);
                     }
                 }
                 cx.notify();
@@ -408,11 +521,14 @@ impl ConnectionModalView {
             return;
         };
         self.error = None;
-        self.notice = Some(if needs_restart(&cfg) {
-            "已保存，重启内置代理后生效".to_owned()
-        } else {
-            "已保存".to_owned()
-        });
+        self.notice = Some((
+            NoticeTone::Success,
+            if needs_restart(&cfg) {
+                "已保存，重启内置代理后生效".to_owned()
+            } else {
+                "已保存".to_owned()
+            },
+        ));
         cx.notify();
     }
 
@@ -436,22 +552,26 @@ impl ConnectionModalView {
     }
 
     fn restart_local(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
         let Some(cfg) = self.save_local_config(cx) else {
             return;
         };
-        self.busy = true;
+        self.busy = Some(BusyAction::RestartLocal);
         self.error = None;
-        self.notice = Some("正在重启内置代理…".to_owned());
+        self.notice = Some((NoticeTone::Success, "正在重启内置代理…".to_owned()));
         cx.notify();
 
         cx.spawn(async move |this, cx| {
             let result = crate::runtime::spawn(local_proxy::restart_local_proxy(cfg)).await;
             let _ = this.update(cx, |this, cx| {
-                this.busy = false;
+                this.busy = None;
                 match result {
                     Ok(Ok(conn)) => {
                         this.error = None;
-                        this.notice = Some(format!("内置代理已按新配置重启，监听 {}", conn.origin));
+                        this.notice =
+                            Some((NoticeTone::Success, format!("内置代理已按新配置重启，监听 {}", conn.origin)));
                         cx.emit(ConnectionModalEvent::LocalProxyChanged);
                         if this.connected_embedded {
                             cx.emit(ConnectionModalEvent::Connect(conn));
@@ -472,7 +592,7 @@ impl ConnectionModalView {
     fn stop_local(&mut self, cx: &mut Context<Self>) {
         local_proxy::stop_local_proxy();
         self.error = None;
-        self.notice = Some("已停止内置代理（如接管了系统代理，已自动还原）".to_owned());
+        self.notice = Some((NoticeTone::Success, "已停止内置代理（如接管了系统代理，已自动还原）".to_owned()));
         cx.emit(ConnectionModalEvent::LocalProxyChanged);
         cx.notify();
     }
@@ -495,11 +615,14 @@ impl ConnectionModalView {
         match local_proxy::generate_local_ca(&cert_path, &key_path) {
             Ok(()) => {
                 self.error = None;
-                self.notice = Some(if local_proxy::status().running {
-                    format!("已生成新的 CA：{}。需重启内置代理并重新信任 CA 后生效", cert_path.display())
-                } else {
-                    format!("已生成新的 CA：{}。请点击「信任 CA」安装到系统", cert_path.display())
-                });
+                self.notice = Some((
+                    NoticeTone::Success,
+                    if local_proxy::status().running {
+                        format!("已生成新的 CA：{}。需重启内置代理并重新信任 CA 后生效", cert_path.display())
+                    } else {
+                        format!("已生成新的 CA：{}。请点击「信任 CA」安装到系统", cert_path.display())
+                    },
+                ));
             }
             Err(err) => {
                 self.notice = None;
@@ -510,10 +633,13 @@ impl ConnectionModalView {
     }
 
     fn trust_ca(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
         let cert_path = PathBuf::from(self.lp_ca_cert.read(cx).value().trim());
-        self.busy = true;
+        self.busy = Some(BusyAction::TrustLocalCa);
         self.error = None;
-        self.notice = Some("正在唤起系统证书信任授权…".to_owned());
+        self.notice = Some((NoticeTone::Success, "正在唤起系统证书信任授权…".to_owned()));
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -524,11 +650,11 @@ impl ConnectionModalView {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
-                this.busy = false;
+                this.busy = None;
                 match res {
                     Ok(Ok(msg)) => {
                         this.error = None;
-                        this.notice = Some(msg);
+                        this.notice = Some((NoticeTone::Success, msg));
                     }
                     Ok(Err(err)) | Err(err) => {
                         this.notice = None;
@@ -625,16 +751,12 @@ impl Render for ConnectionModalView {
                         .child(err),
                 )
             })
-            .when_some(self.notice.clone(), |el, msg| {
-                el.child(
-                    div()
-                        .px(px(16.))
-                        .py(px(8.))
-                        .bg(theme.success.opacity(0.15))
-                        .text_color(theme.success)
-                        .text_sm()
-                        .child(msg),
-                )
+            .when_some(self.notice.clone(), |el, (tone, msg)| {
+                let (bg, fg) = match tone {
+                    NoticeTone::Success => (theme.success.opacity(0.15), theme.success),
+                    NoticeTone::Warning => status_colors(Some(400), theme.is_dark()),
+                };
+                el.child(div().px(px(16.)).py(px(8.)).bg(bg).text_color(fg).text_sm().child(msg))
             })
             .child(
                 div()
@@ -904,7 +1026,8 @@ impl ConnectionModalView {
                                 Button::new("trust-ca")
                                     .small()
                                     .primary()
-                                    .loading(self.busy)
+                                    .loading(self.busy == Some(BusyAction::TrustLocalCa))
+                                    .disabled(self.busy.is_some())
                                     .label("信任 CA")
                                     .tooltip("将 CA 证书安装到当前用户的系统信任库")
                                     .on_click(cx.listener(|this, _, _, cx| this.trust_ca(cx))),
@@ -978,7 +1101,8 @@ impl ConnectionModalView {
                         Button::new("restart-lp")
                             .small()
                             .primary()
-                            .loading(self.busy)
+                            .loading(self.busy == Some(BusyAction::RestartLocal))
+                            .disabled(self.busy.is_some())
                             .label("保存并重启")
                             .on_click(cx.listener(|this, _, _, cx| this.restart_local(cx)))
                     } else {
@@ -1003,6 +1127,75 @@ impl ConnectionModalView {
             (true, false) => "系统钥匙串",
             (false, _) => "本地凭据文件",
         };
+
+        let is_dark = theme.is_dark();
+        let (warn_bg, warn_fg) = status_colors(Some(400), is_dark);
+        let trusting_remote = self.busy == Some(BusyAction::TrustRemoteCa);
+        let testing_remote = self.busy == Some(BusyAction::TestRemote);
+        let ca_known_missing = self.remote_ca_available == Some(false);
+        let ca_known_ready = self.remote_ca_available == Some(true);
+
+        let remote_ca_section = section("MITM 证书").child(
+            div()
+                .p(px(10.))
+                .rounded(px(6.))
+                .bg(if ca_known_missing { warn_bg } else { theme.secondary })
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(if ca_known_missing {
+                                    warn_fg
+                                } else if ca_known_ready {
+                                    theme.success
+                                } else {
+                                    muted
+                                })
+                                .child(if ca_known_missing {
+                                    "⚠ 远程服务端未配置 MITM CA，无法对 HTTPS 流量进行 MITM 解密和明文抓取（仅按普通隧道转发）"
+                                } else if ca_known_ready {
+                                    "● 远程服务端已配置 MITM CA。本机通过该代理抓包时，需信任此 CA"
+                                } else {
+                                    "从远程服务端拉取 CA 证书并一键安装到当前用户的系统信任库"
+                                }),
+                        )
+                        .child(
+                            div().flex_none().child(
+                                Button::new("trust-remote-ca")
+                                    .small()
+                                    .when(ca_known_ready, |b| b.primary())
+                                    .when(!ca_known_ready, |b| b.outline())
+                                    .loading(trusting_remote)
+                                    .disabled(self.busy.is_some() || ca_known_missing)
+                                    .label(if trusting_remote { "信任中…" } else { "信任远程 CA" })
+                                    .tooltip(if ca_known_missing {
+                                        "远程服务端未配置 MITM CA"
+                                    } else {
+                                        "拉取远程服务端的 /mitm/ca.crt 并安装到当前用户的系统信任库"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| this.trust_remote_ca(cx))),
+                            ),
+                        ),
+                )
+                .when(ca_known_missing, |d| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(warn_fg)
+                            .child("请在远程服务端启动参数中添加 --mitm-ca-cert <证书.pem> --mitm-ca-key <私钥.pem> 后重启。"),
+                    )
+                }),
+        );
 
         let content = div()
             .id("profile-scroll")
@@ -1045,7 +1238,8 @@ impl ConnectionModalView {
                     this.accept_invalid_certs = *checked;
                     cx.notify();
                 }),
-            ));
+            ))
+            .child(remote_ca_section);
 
         let delete_controls = if self.confirm_delete_profile {
             div()
@@ -1103,8 +1297,9 @@ impl ConnectionModalView {
                         Button::new("test-conn")
                             .small()
                             .outline()
-                            .label(if self.busy { "测试中…" } else { "测试连接" })
-                            .loading(self.busy)
+                            .label(if testing_remote { "测试中…" } else { "测试连接" })
+                            .loading(testing_remote)
+                            .disabled(self.busy.is_some())
                             .on_click(cx.listener(|this, _, _, cx| this.test_connection(cx))),
                     )
                     .child(

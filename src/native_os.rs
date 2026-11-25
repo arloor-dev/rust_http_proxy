@@ -177,7 +177,7 @@ fn sync_macos_plist_at(plist: &Path, exe: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// Install and trust the given MITM CA PEM certificate in the current user's OS trust store.
+/// Install and trust the given MITM CA PEM certificate file in the current user's OS trust store.
 pub fn trust_ca_certificate(cert_path: &Path) -> Result<String> {
     if !cert_path.exists() {
         return Err(anyhow::anyhow!(
@@ -188,38 +188,14 @@ pub fn trust_ca_certificate(cert_path: &Path) -> Result<String> {
 
     #[cfg(target_os = "macos")]
     {
-        let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("无法定位用户主目录"))?;
-        let keychain = home.join("Library").join("Keychains").join("login.keychain-db");
-        let output = std::process::Command::new("security")
-            .args([
-                "add-trusted-cert",
-                "-r",
-                "trustRoot",
-                "-k",
-                &keychain.display().to_string(),
-                &cert_path.display().to_string(),
-            ])
-            .output()?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            return Err(anyhow::anyhow!(
-                "安装信任 CA 未完成（可能已取消授权）: {}",
-                if stderr.is_empty() {
-                    output.status.to_string()
-                } else {
-                    stderr
-                }
-            ));
-        }
-        Ok("已将 MITM CA 安装并设为登录钥匙串「始终信任」".to_owned())
+        trust_ca_file_macos(cert_path)
     }
 
     #[cfg(target_os = "windows")]
     {
         let pem = std::fs::read_to_string(cert_path)
             .map_err(|e| anyhow::anyhow!("读取 CA 证书失败 {}: {e}", cert_path.display()))?;
-        let der = pem_to_der(&pem)?;
-        windows::trust_root_certificate(&der)
+        trust_ca_pem(&pem)
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -228,7 +204,66 @@ pub fn trust_ca_certificate(cert_path: &Path) -> Result<String> {
     }
 }
 
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+/// Install and trust a MITM CA PEM certificate string (e.g. fetched from a remote proxy)
+/// in the current user's OS trust store.
+pub fn trust_ca_pem(pem: &str) -> Result<String> {
+    let der = pem_to_der(pem)?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = der;
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_path = std::env::temp_dir().join(format!("mitm-desktop-ca-{}-{unique}.crt", std::process::id()));
+        std::fs::write(&tmp_path, pem)
+            .map_err(|e| anyhow::anyhow!("写入临时 CA 证书失败 {}: {e}", tmp_path.display()))?;
+        let result = trust_ca_file_macos(&tmp_path);
+        let _ = std::fs::remove_file(&tmp_path);
+        result
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        windows::trust_root_certificate(&der)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = der;
+        Err(anyhow::anyhow!("当前平台暂不支持一键信任 CA，请点击「下载 CA」后手动导入系统或浏览器信任库"))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn trust_ca_file_macos(cert_path: &Path) -> Result<String> {
+    let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("无法定位用户主目录"))?;
+    let keychain = home.join("Library").join("Keychains").join("login.keychain-db");
+    let output = std::process::Command::new("security")
+        .args([
+            "add-trusted-cert",
+            "-r",
+            "trustRoot",
+            "-k",
+            &keychain.display().to_string(),
+            &cert_path.display().to_string(),
+        ])
+        .output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(anyhow::anyhow!(
+            "安装信任 CA 未完成（可能已取消授权）: {}",
+            if stderr.is_empty() {
+                output.status.to_string()
+            } else {
+                stderr
+            }
+        ));
+    }
+    Ok("已将 MITM CA 安装并设为登录钥匙串「始终信任」".to_owned())
+}
+
 fn pem_to_der(pem: &str) -> Result<Vec<u8>> {
     use base64::Engine as _;
     const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
@@ -449,6 +484,13 @@ mod tests {
         let pem = "-----BEGIN CERTIFICATE-----\nAAEC\nAwQ=\n-----END CERTIFICATE-----\n";
         assert_eq!(super::pem_to_der(pem).expect("decode pem"), vec![0, 1, 2, 3, 4]);
         assert!(super::pem_to_der("not a pem").is_err());
+    }
+
+    #[test]
+    fn trust_ca_pem_rejects_non_pem_payloads() {
+        assert!(super::trust_ca_pem("").is_err());
+        assert!(super::trust_ca_pem("<html>404</html>").is_err());
+        assert!(super::trust_ca_pem("-----BEGIN CERTIFICATE-----\n!!!invalid!!!\n-----END CERTIFICATE-----").is_err());
     }
 
     #[cfg(target_os = "windows")]

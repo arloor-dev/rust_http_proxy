@@ -445,11 +445,24 @@ impl MitmClient {
                 .ok_or_else(|| anyhow!("内置代理未配置 MITM CA")),
             ClientBackend::Remote(http) => {
                 let url = format!("{}/mitm/ca.crt", self.origin);
-                let resp = self.send_raw(http, Method::GET, &url, None, None).await?;
+                let resp = match self.send_raw(http, Method::GET, &url, None, None).await {
+                    Ok(resp) => resp,
+                    Err(err) if err.to_string().contains("(HTTP 404)") => {
+                        return Err(anyhow!(
+                            "远程服务端未配置 MITM CA，无法解密 HTTPS 流量。请在服务端启动参数中添加 --mitm-ca-cert 与 --mitm-ca-key 后重启"
+                        ));
+                    }
+                    Err(err) => return Err(err),
+                };
                 let bytes = resp.bytes().await.context("读取 CA 证书失败")?;
                 Ok(bytes.to_vec())
             }
         }
+    }
+
+    pub async fn download_ca_pem_string(&self) -> Result<String> {
+        let bytes = self.download_ca_pem().await?;
+        String::from_utf8(bytes).map_err(|_| anyhow!("服务端返回的 CA 证书不是有效的 UTF-8 PEM 文本"))
     }
 
     /// Stage 3: Replay a captured HTTP request either through the connected proxy or directly.

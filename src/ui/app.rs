@@ -30,6 +30,7 @@ use crate::model::{
     HostGroup, RecentProxyRequest, RecordDetail, RecordFilter, RecordSummary, Settings, SettingsPatch, Target,
     TlsErrorGroup,
 };
+use crate::native_os;
 use crate::profiles::{self, ActiveConnection, AppConfig, FontArea};
 use crate::shell;
 use crate::system_proxy;
@@ -40,7 +41,7 @@ use crate::ui::recent_requests::{RecentRequestsEvent, RecentRequestsView};
 use crate::ui::replay_modal::{ReplayModalEvent, ReplayModalView};
 use crate::ui::scaled::{rpx, scaled};
 use crate::ui::stub_rules::{StubRulesEvent, StubRulesView};
-use crate::ui::{badge_pill, capture_state_badge, method_badge, status_badge};
+use crate::ui::{badge_pill, capture_state_badge, method_badge, status_badge, status_colors};
 use crate::url_groups::filter_url_groups;
 
 const METHODS: &[&str] = &["", "GET", "POST", "PUT", "PATCH", "DELETE"];
@@ -139,6 +140,8 @@ pub struct MitmDesktopApp {
     target_suffix_filter: String,
     expanded_host: String,
     show_tls_errors: bool,
+    ca_warning_dismissed: bool,
+    trusting_ca: bool,
     show_body_limit_menu: bool,
     pin_to_latest: bool,
     history_dirty: bool,
@@ -326,6 +329,8 @@ impl MitmDesktopApp {
             target_suffix_filter: String::new(),
             expanded_host: String::new(),
             show_tls_errors: false,
+            ca_warning_dismissed: false,
+            trusting_ca: false,
             show_body_limit_menu: false,
             pin_to_latest: true,
             history_dirty: false,
@@ -507,6 +512,8 @@ impl MitmDesktopApp {
         self.connection_epoch += 1;
         let epoch = self.connection_epoch;
         self.live = false;
+        self.settings = None;
+        self.ca_warning_dismissed = false;
         self.error = None;
         self.records.clear();
         self.records_total = 0;
@@ -653,13 +660,17 @@ impl MitmDesktopApp {
     }
 
     fn show_toast(&mut self, msg: String, cx: &mut Context<Self>) {
+        self.show_toast_for(msg, Duration::from_millis(1800), cx);
+    }
+
+    fn show_toast_for(&mut self, msg: String, duration: Duration, cx: &mut Context<Self>) {
         self.toast_seq += 1;
         let seq = self.toast_seq;
         self.toast = Some(msg);
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let _ = crate::runtime::spawn(async {
-                tokio::time::sleep(Duration::from_millis(1800)).await;
+            let _ = crate::runtime::spawn(async move {
+                tokio::time::sleep(duration).await;
             })
             .await;
             let _ = this.update(cx, |this, cx| {
@@ -705,6 +716,10 @@ impl MitmDesktopApp {
                                 && !targets.iter().any(|t| t.suffix == this.target_suffix_filter)
                             {
                                 this.target_suffix_filter.clear();
+                            }
+                            let prev_ca_available = this.settings.as_ref().map(|s| s.ca_available);
+                            if prev_ca_available == Some(true) && !settings.ca_available {
+                                this.ca_warning_dismissed = false;
                             }
                             this.settings = Some(settings);
                             this.targets = targets.clone();
@@ -1188,6 +1203,43 @@ impl MitmDesktopApp {
         .detach();
     }
 
+    fn trust_active_ca(&mut self, cx: &mut Context<Self>) {
+        if self.trusting_ca {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.trusting_ca = true;
+        self.error = None;
+        self.show_toast("正在拉取 CA 并唤起系统信任授权…".to_owned(), cx);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = crate::runtime::spawn(async move {
+                let pem = client.download_ca_pem_string().await?;
+                tokio::task::spawn_blocking(move || native_os::trust_ca_pem(&pem))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e}"))?
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                this.trusting_ca = false;
+                match res {
+                    Ok(Ok(msg)) => {
+                        this.error = None;
+                        this.show_toast_for(msg, Duration::from_millis(3600), cx);
+                    }
+                    Ok(Err(err)) | Err(err) => {
+                        this.error = Some(format!("信任 CA 失败: {err}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     fn export_record_text(&mut self, record: RecordDetail, cx: &mut Context<Self>) {
         let default_dir = dirs::download_dir().unwrap_or_else(|| PathBuf::from("."));
         let suggested = export_filename(&record);
@@ -1243,9 +1295,15 @@ impl MitmDesktopApp {
     }
 
     fn open_connection_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_connection_modal_impl(false, window, cx);
+    }
+
+    fn open_connection_modal_impl(&mut self, force_local: bool, window: &mut Window, cx: &mut Context<Self>) {
         let cfg = self.config.clone();
         let connected_embedded = self.connection.embedded.is_some();
-        let view = cx.new(|cx| ConnectionModalView::new(cfg, connected_embedded, window, cx));
+        let active_ca_available = self.settings.as_ref().map(|s| s.ca_available);
+        let view = cx
+            .new(|cx| ConnectionModalView::new(cfg, connected_embedded, active_ca_available, force_local, window, cx));
         // Move focus off main-window inputs: their `clean_on_escape` would otherwise consume Esc.
         window.focus(&view.focus_handle(cx), cx);
         let sub = cx.subscribe_in(&view, window, |this, _, ev: &ConnectionModalEvent, window, cx| match ev {
@@ -1364,7 +1422,7 @@ impl MitmDesktopApp {
 
 impl Render for MitmDesktopApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (border, bg, fg, muted, danger, warning, secondary, primary, primary_fg) = {
+        let (border, bg, fg, muted, danger, warning, secondary, primary, primary_fg, is_dark) = {
             let t = cx.theme();
             (
                 t.border,
@@ -1376,9 +1434,14 @@ impl Render for MitmDesktopApp {
                 t.secondary,
                 t.primary,
                 t.primary_foreground,
+                t.is_dark(),
             )
         };
         let tls_error_total: i64 = self.tls_errors.iter().map(|g| g.count).sum();
+        let ca_missing = self.settings.as_ref().is_some_and(|s| !s.ca_available);
+        let ca_available = self.settings.as_ref().is_some_and(|s| s.ca_available);
+        let is_local = self.client.as_ref().is_some_and(MitmClient::is_local);
+        let (warn_bg, warn_fg) = status_colors(Some(400), is_dark);
         let font_scales = self.config.font_scales;
 
         div()
@@ -1461,6 +1524,63 @@ impl Render for MitmDesktopApp {
                                 ),
                         )
                     })
+                    .when(ca_missing && !self.ca_warning_dismissed, |el| {
+                        el.child(
+                            div()
+                                .px(px(12.))
+                                .py(px(6.))
+                                .bg(warn_bg)
+                                .border_b_1()
+                                .border_color(warning.opacity(0.35))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.))
+                                .text_xs()
+                                .text_color(warn_fg)
+                                .child(div().flex_1().min_w_0().child(if is_local {
+                                    "⚠ 当前内置代理未配置 MITM CA，无法进行 HTTPS MITM 解密和明文抓取。请前往「连接 → 内置代理」生成并配置 CA 后重启。"
+                                } else {
+                                    "⚠ 当前远程代理未配置 MITM CA，无法进行 HTTPS MITM 解密和明文抓取（仅按普通隧道转发）。请在远程服务端启动参数中添加 --mitm-ca-cert <证书.pem> --mitm-ca-key <私钥.pem> 后重启。"
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(if is_local {
+                                            Button::new("ca-warn-open-local")
+                                                .xsmall()
+                                                .outline()
+                                                .label("配置 CA")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.open_connection_modal_impl(true, window, cx);
+                                                }))
+                                        } else {
+                                            Button::new("ca-warn-copy-flags")
+                                                .xsmall()
+                                                .outline()
+                                                .label("复制参数示例")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if copy_text_to_clipboard(
+                                                        "--mitm-ca-cert mitm-ca-cert.pem --mitm-ca-key mitm-ca-key.pem",
+                                                    )
+                                                    .is_ok()
+                                                    {
+                                                        this.show_toast("已复制服务端 CA 启动参数示例".to_owned(), cx);
+                                                    }
+                                                }))
+                                        })
+                                        .child(Button::new("ca-warn-dismiss").xsmall().ghost().label("×").on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.ca_warning_dismissed = true;
+                                                cx.notify();
+                                            }),
+                                        )),
+                                ),
+                        )
+                    })
                     .when(self.show_tls_errors && tls_error_total > 0, |el| {
                         el.child(
                             div()
@@ -1483,12 +1603,31 @@ impl Render for MitmDesktopApp {
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .child("CA 未信任错误 · 按域名 + 客户端 IP 聚合"),
                                         )
-                                        .child(Button::new("tls-err-close").xsmall().ghost().label("×").on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.show_tls_errors = false;
-                                                cx.notify();
-                                            }),
-                                        )),
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .when(ca_available, |d| {
+                                                    d.child(
+                                                        Button::new("tls-err-trust-ca")
+                                                            .xsmall()
+                                                            .primary()
+                                                            .loading(self.trusting_ca)
+                                                            .disabled(self.trusting_ca)
+                                                            .label(if self.trusting_ca { "信任中…" } else { "一键信任 CA" })
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.trust_active_ca(cx);
+                                                            })),
+                                                    )
+                                                })
+                                                .child(Button::new("tls-err-close").xsmall().ghost().label("×").on_click(
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.show_tls_errors = false;
+                                                        cx.notify();
+                                                    }),
+                                                )),
+                                        ),
                                 )
                                 .children(self.tls_errors.iter().map(|g| {
                                     div()
@@ -1607,7 +1746,7 @@ impl MitmDesktopApp {
         let muted = theme.muted_foreground;
         let capture_enabled = self.settings.as_ref().map(|s| s.capture_enabled).unwrap_or(false);
         let capture_locked = self.settings.as_ref().map(|s| s.capture_cli_managed).unwrap_or(false);
-        let ca_available = self.settings.as_ref().map(|s| s.ca_available).unwrap_or(false);
+        let ca_state = self.settings.as_ref().map(|s| s.ca_available);
         let db_bytes = self.settings.as_ref().map(|s| s.db_bytes).unwrap_or(0);
         let is_local = self.client.as_ref().is_some_and(MitmClient::is_local);
         let live_label = if !self.live {
@@ -1735,18 +1874,43 @@ impl MitmDesktopApp {
                     .flex_wrap()
                     .items_center()
                     .gap(px(6.))
-                    .child(if ca_available {
-                        Button::new("btn-dl-ca")
-                            .xsmall()
-                            .outline()
-                            .label("● 下载 CA")
-                            .tooltip("导出服务端 MITM CA 证书到本地")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.download_ca_dialog(cx);
-                            }))
-                            .into_any_element()
-                    } else {
-                        badge_pill("未配置 CA", theme.secondary, muted).into_any_element()
+                    .when_some(ca_state, |d, ca_available| {
+                        if ca_available {
+                            d.child(
+                                Button::new("btn-trust-ca")
+                                    .xsmall()
+                                    .outline()
+                                    .loading(self.trusting_ca)
+                                    .disabled(self.trusting_ca)
+                                    .label(if self.trusting_ca { "信任中…" } else { "信任 CA" })
+                                    .tooltip("将当前代理的 MITM CA 证书一键安装到当前用户的系统信任库")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.trust_active_ca(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("btn-dl-ca")
+                                    .xsmall()
+                                    .outline()
+                                    .label("● 下载 CA")
+                                    .tooltip("导出服务端 MITM CA 证书到本地")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.download_ca_dialog(cx);
+                                    })),
+                            )
+                        } else {
+                            d.child(
+                                Button::new("btn-ca-missing")
+                                    .xsmall()
+                                    .warning()
+                                    .label("⚠ 未配置 CA")
+                                    .tooltip("当前代理未配置 MITM CA，无法进行 HTTPS MITM 解密（点击展开或收起说明）")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ca_warning_dismissed = !this.ca_warning_dismissed;
+                                        cx.notify();
+                                    })),
+                            )
+                        }
                     })
                     .when(tls_error_total > 0, |d| {
                         d.child(
@@ -2270,6 +2434,8 @@ impl MitmDesktopApp {
                     .child(div().w(COL_CAPTURE).flex_shrink_0().child("抓取")),
             )
             .child(if record_count == 0 {
+                let ca_missing = self.settings.as_ref().is_some_and(|s| !s.ca_available);
+                let is_local = self.client.as_ref().is_some_and(MitmClient::is_local);
                 div()
                     .flex_1()
                     .flex()
@@ -2280,11 +2446,19 @@ impl MitmDesktopApp {
                     .text_color(muted)
                     .child(div().text_sm().child(if has_filters {
                         "没有匹配的记录"
+                    } else if ca_missing {
+                        "未配置 MITM CA，无法解密 HTTPS 流量"
                     } else {
                         "等待 MITM 流量"
                     }))
                     .child(div().text_xs().child(if has_filters {
                         "试试放宽筛选条件"
+                    } else if ca_missing {
+                        if is_local {
+                            "请前往「连接 → 内置代理」生成或配置 CA 证书并重启内置代理"
+                        } else {
+                            "远程服务端需通过 --mitm-ca-cert 与 --mitm-ca-key 配置 CA 后重启，MITM 解密与明文抓取才会生效"
+                        }
                     } else if cfg!(target_os = "macos") {
                         "命中目标的 HTTPS 请求会实时出现在这里（可在菜单栏或按 ⌘, 管理本地与远程代理）"
                     } else {
