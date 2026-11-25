@@ -6,8 +6,8 @@
 #[cfg(target_os = "macos")]
 use gpui::ActivationPolicy;
 use gpui::{
-    App, AppContext as _, Bounds, Global, KeyBinding, Menu, MenuItem, OsAction, Size, WeakEntity, Window, WindowBounds,
-    WindowHandle, WindowOptions, actions, px,
+    App, AppContext as _, Bounds, Global, KeyBinding, Menu, MenuItem, OsAction, Pixels, Size, WeakEntity, Window,
+    WindowBounds, WindowHandle, WindowOptions, actions, px,
 };
 use gpui_component::Root;
 use rust_http_proxy::mitm_embedded::MitmSettingsPatch;
@@ -299,6 +299,32 @@ pub fn sync_tray(cx: &App) {
     }
 }
 
+const DEFAULT_WINDOW_MIN_WIDTH: f32 = 1680.;
+const DEFAULT_WINDOW_MAX_WIDTH: f32 = 2048.;
+const DEFAULT_WINDOW_WIDTH_RATIO: f32 = 0.90;
+const DEFAULT_WINDOW_MIN_HEIGHT: f32 = 900.;
+const DEFAULT_WINDOW_MAX_HEIGHT: f32 = 1080.;
+const DEFAULT_WINDOW_HEIGHT_RATIO: f32 = 0.88;
+
+fn default_main_window_size(visible: Option<Size<Pixels>>) -> Size<Pixels> {
+    let fallback = Size::new(px(DEFAULT_WINDOW_MIN_WIDTH), px(DEFAULT_WINDOW_MIN_HEIGHT));
+    let Some(visible) = visible else {
+        return fallback;
+    };
+    if visible.width <= px(0.) || visible.height <= px(0.) {
+        return fallback;
+    }
+    let width = (visible.width * DEFAULT_WINDOW_WIDTH_RATIO)
+        .max(px(DEFAULT_WINDOW_MIN_WIDTH))
+        .min(px(DEFAULT_WINDOW_MAX_WIDTH))
+        .min(visible.width);
+    let height = (visible.height * DEFAULT_WINDOW_HEIGHT_RATIO)
+        .max(px(DEFAULT_WINDOW_MIN_HEIGHT))
+        .min(px(DEFAULT_WINDOW_MAX_HEIGHT))
+        .min(visible.height);
+    Size::new(width, height)
+}
+
 pub fn show_main_window(cx: &mut App) {
     #[cfg(target_os = "macos")]
     {
@@ -329,7 +355,8 @@ pub fn show_main_window(cx: &mut App) {
         }
     }
 
-    let bounds = Bounds::centered(None, Size::new(px(1420.), px(880.)), cx);
+    let visible_size = cx.primary_display().map(|display| display.visible_bounds().size);
+    let bounds = Bounds::centered(None, default_main_window_size(visible_size), cx);
     #[cfg(target_os = "windows")]
     let window_bounds = WindowBounds::Maximized(bounds);
     #[cfg(not(target_os = "windows"))]
@@ -745,5 +772,22 @@ mod tests {
             })
         });
         assert!(!has_menu_quit, "macOS app menu should not expose QuitApp");
+    }
+
+    #[test]
+    fn default_main_window_size_scales_width_to_display() {
+        assert_eq!(default_main_window_size(None), Size::new(px(1680.), px(900.)));
+        assert_eq!(default_main_window_size(Some(Size::new(px(0.), px(0.)))), Size::new(px(1680.), px(900.)));
+        // Compact 14" MacBook display: fill visible width instead of leaving a narrow window.
+        assert_eq!(default_main_window_size(Some(Size::new(px(1512.), px(900.)))), Size::new(px(1512.), px(900.)));
+        // 16" MacBook display: widen to 1680px while leaving a slight horizontal margin.
+        assert_eq!(
+            default_main_window_size(Some(Size::new(px(1728.), px(1030.)))),
+            Size::new(px(1680.), px(1030. * 0.88))
+        );
+        // 1920px external display: use 90% width.
+        assert_eq!(default_main_window_size(Some(Size::new(px(1920.), px(1000.)))), Size::new(px(1728.), px(900.)));
+        // 27" / ultrawide display: cap width at 2048px and height at 1080px.
+        assert_eq!(default_main_window_size(Some(Size::new(px(2560.), px(1360.)))), Size::new(px(2048.), px(1080.)));
     }
 }
