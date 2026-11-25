@@ -15,7 +15,10 @@ use gpui_component::scroll::ScrollableElement as _;
 use crate::client::MitmClient;
 use crate::local_proxy::{self, LocalProxyStatus};
 use crate::native_os;
-use crate::profiles::{self, ActiveConnection, AppConfig, ConnectionProfile, LocalProxyConfig, normalize_origin};
+use crate::profiles::{
+    self, ActiveConnection, AppConfig, ConnectionProfile, LocalProxyConfig, normalize_origin,
+    validate_forward_bypass_url,
+};
 use crate::ui::scaled::{modal_max_size, rpx};
 use crate::ui::{form_row, status_colors};
 
@@ -84,8 +87,7 @@ pub struct ConnectionModalView {
     lp_ca_cert: Entity<InputState>,
     lp_ca_key: Entity<InputState>,
     lp_db_file: Entity<InputState>,
-    lp_suffixes: Entity<InputState>,
-    lp_force_dump: bool,
+    lp_forward_bypass_url: Entity<InputState>,
     show_advanced: bool,
     // Status / feedback
     busy: Option<BusyAction>,
@@ -135,7 +137,12 @@ impl ConnectionModalView {
         let lp_ca_cert = text_input(window, cx, "CA 证书 PEM 路径", lp.ca_cert_path);
         let lp_ca_key = text_input(window, cx, "CA 私钥 PEM 路径", lp.ca_key_path);
         let lp_db_file = text_input(window, cx, "SQLite 数据库路径", lp.db_file);
-        let lp_suffixes = text_input(window, cx, "逗号分隔，如 example.com, api.test.local", lp.domain_suffixes);
+        let lp_forward_bypass_url = text_input(
+            window,
+            cx,
+            "留空直连，如 http://127.0.0.1:7890 或 https://user:pass@proxy.example.com:8443",
+            lp.forward_bypass_url,
+        );
 
         // Re-render on edits so the "needs restart" hint and CA status stay current.
         let mut subs: Vec<Subscription> = [
@@ -145,7 +152,7 @@ impl ConnectionModalView {
             &lp_pass,
             &lp_ca_key,
             &lp_db_file,
-            &lp_suffixes,
+            &lp_forward_bypass_url,
         ]
         .into_iter()
         .map(|input| {
@@ -187,7 +194,6 @@ impl ConnectionModalView {
 
         let mut this = Self {
             focus_handle: cx.focus_handle(),
-            lp_force_dump: lp.force_dump,
             config,
             selection: Selection::Local,
             connected_embedded,
@@ -213,7 +219,7 @@ impl ConnectionModalView {
             lp_ca_cert,
             lp_ca_key,
             lp_db_file,
-            lp_suffixes,
+            lp_forward_bypass_url,
             show_advanced: false,
             busy: None,
             error: None,
@@ -710,6 +716,7 @@ impl ConnectionModalView {
         if port == 0 {
             return Err("监听端口不能为 0".to_owned());
         }
+        let forward_bypass_url = validate_forward_bypass_url(self.lp_forward_bypass_url.read(cx).value().as_ref())?;
         Ok(LocalProxyConfig {
             host: self.lp_host.read(cx).value().trim().to_owned(),
             port,
@@ -718,8 +725,7 @@ impl ConnectionModalView {
             ca_cert_path: self.lp_ca_cert.read(cx).value().trim().to_owned(),
             ca_key_path: self.lp_ca_key.read(cx).value().trim().to_owned(),
             db_file: self.lp_db_file.read(cx).value().trim().to_owned(),
-            domain_suffixes: self.lp_suffixes.read(cx).value().trim().to_owned(),
-            force_dump: self.lp_force_dump,
+            forward_bypass_url,
         })
     }
 
@@ -1211,18 +1217,13 @@ impl ConnectionModalView {
                     ),
             )
             .child(hint("填写后可在浏览器打开 <代理地址>/mitm 管理；桌面端本身不需要这组账号", muted))
-            .child(form_row("启动时附加的解密域名后缀", Input::new(&self.lp_suffixes).small()))
-            .child(hint("以启动参数形式加载，侧栏显示「参数」标记且不能在面板删除；日常使用建议直接在侧栏添加", muted))
-            .child(crate::ui::pref_switch_row(
-                "lp-force-dump",
-                "启动时强制开启明文抓取（--mitm-dump）",
-                "开启后顶部工具栏的明文抓取开关会被锁定",
-                self.lp_force_dump,
+            .child(form_row(
+                "上游代理（--forward-bypass-url）",
+                Input::new(&self.lp_forward_bypass_url).small().cleanable(true),
+            ))
+            .child(hint(
+                "将内置代理的出站流量经由上游 HTTP/HTTPS 代理链式转发；如需认证请写入 URL（特殊字符需 URL 编码），留空则直连",
                 muted,
-                cx.listener(|this, checked, _, cx| {
-                    this.lp_force_dump = *checked;
-                    cx.notify();
-                }),
             ));
 
         let content = div()

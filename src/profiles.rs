@@ -23,6 +23,7 @@ pub struct ConnectionProfile {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LocalProxyConfig {
     pub host: String,
     pub port: u16,
@@ -31,8 +32,7 @@ pub struct LocalProxyConfig {
     pub ca_cert_path: String,
     pub ca_key_path: String,
     pub db_file: String,
-    pub domain_suffixes: String,
-    pub force_dump: bool,
+    pub forward_bypass_url: String,
 }
 
 impl Default for LocalProxyConfig {
@@ -46,8 +46,7 @@ impl Default for LocalProxyConfig {
             ca_cert_path: base.join("ca").join("mitm-ca-cert.pem").display().to_string(),
             ca_key_path: base.join("ca").join("mitm-ca-key.pem").display().to_string(),
             db_file: base.join("mitm.sqlite3").display().to_string(),
-            domain_suffixes: String::new(),
-            force_dump: false,
+            forward_bypass_url: String::new(),
         }
     }
 }
@@ -420,6 +419,31 @@ pub fn normalize_origin(raw: &str) -> Result<String, String> {
     Ok(origin)
 }
 
+pub fn validate_forward_bypass_url(raw: &str) -> Result<String, String> {
+    use clap::Parser as _;
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("上游代理地址不能包含空白字符".to_owned());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| {
+        "上游代理地址格式无效，例如 http://127.0.0.1:7890 或 https://user:pass@proxy.example.com:8443".to_owned()
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("上游代理地址必须以 http:// 或 https:// 开头".to_owned());
+    }
+    if parsed.host_str().is_none() {
+        return Err("上游代理地址缺少主机名".to_owned());
+    }
+    rust_http_proxy::config::Param::try_parse_from(["rust_http_proxy", "--forward-bypass-url", trimmed]).map_err(
+        |_| "上游代理地址包含未编码字符或格式不被代理接受，请对用户名/密码中的特殊字符进行 URL 编码".to_owned(),
+    )?;
+    Ok(trimmed.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,6 +453,38 @@ mod tests {
         assert_eq!(normalize_origin("https://127.0.0.1:444/mitm/").unwrap(), "https://127.0.0.1:444");
         assert_eq!(normalize_origin("http://localhost:7788").unwrap(), "http://localhost:7788");
         assert!(normalize_origin("ftp://example.com").is_err());
+    }
+
+    #[test]
+    fn validates_forward_bypass_url() {
+        assert_eq!(validate_forward_bypass_url("  ").unwrap(), "");
+        assert_eq!(validate_forward_bypass_url("  http://127.0.0.1:7890 ").unwrap(), "http://127.0.0.1:7890");
+        assert_eq!(
+            validate_forward_bypass_url("https://user:p%40ss@proxy.example.com:8443").unwrap(),
+            "https://user:p%40ss@proxy.example.com:8443"
+        );
+        assert!(validate_forward_bypass_url("socks5://127.0.0.1:1080").is_err());
+        assert!(validate_forward_bypass_url("http://127.0.0.1:7890 extra").is_err());
+        assert!(validate_forward_bypass_url("http://用户:密码@127.0.0.1:7890").is_err());
+        assert!(validate_forward_bypass_url("not-a-url").is_err());
+    }
+
+    #[test]
+    fn local_proxy_config_migrates_legacy_json() {
+        let legacy = r#"{
+            "host": "127.0.0.1",
+            "port": 7788,
+            "username": "",
+            "password": "",
+            "ca_cert_path": "/tmp/ca.pem",
+            "ca_key_path": "/tmp/ca.key",
+            "db_file": "/tmp/mitm.sqlite3",
+            "domain_suffixes": "example.com",
+            "force_dump": true
+        }"#;
+        let cfg: LocalProxyConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(cfg.port, 7788);
+        assert!(cfg.forward_bypass_url.is_empty());
     }
 
     fn profile(id: &str, name: &str, origin: &str) -> ConnectionProfile {

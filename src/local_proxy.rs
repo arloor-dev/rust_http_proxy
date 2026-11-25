@@ -153,41 +153,7 @@ pub fn start_local_proxy(cfg: &LocalProxyConfig) -> Result<ActiveConnection> {
         cfg.host.trim()
     };
 
-    let mut args = vec![
-        "rust_http_proxy".to_owned(),
-        "--host".to_owned(),
-        host.to_owned(),
-        "-p".to_owned(),
-        cfg.port.to_string(),
-        "--mitm-db-file".to_owned(),
-        cfg.db_file.trim().to_owned(),
-    ];
-    // Optional Web /mitm credentials: leave empty to keep HTTP /mitm locked (401) while
-    // desktop manages MITM directly in memory.
-    let web_user = cfg.username.trim();
-    if !web_user.is_empty() && !cfg.password.is_empty() {
-        args.push("--mitm-users".to_owned());
-        args.push(format!("{web_user}:{}", cfg.password));
-    }
-    if !cfg.ca_cert_path.trim().is_empty() && !cfg.ca_key_path.trim().is_empty() {
-        args.push("--mitm-ca-cert".to_owned());
-        args.push(cfg.ca_cert_path.trim().to_owned());
-        args.push("--mitm-ca-key".to_owned());
-        args.push(cfg.ca_key_path.trim().to_owned());
-    }
-    if cfg.force_dump {
-        args.push("--mitm-dump".to_owned());
-    }
-    for suffix in cfg
-        .domain_suffixes
-        .split([',', '\n', ' ', ';'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        args.push("--mitm-domain-suffix".to_owned());
-        args.push(suffix.to_owned());
-    }
-
+    let args = build_proxy_args(cfg, host);
     let param = Param::try_parse_from(&args).map_err(|err| anyhow!("解析本地代理启动参数失败: {err}"))?;
 
     let rt = crate::runtime::runtime();
@@ -244,6 +210,37 @@ pub fn start_local_proxy(cfg: &LocalProxyConfig) -> Result<ActiveConnection> {
     })
 }
 
+fn build_proxy_args(cfg: &LocalProxyConfig, host: &str) -> Vec<String> {
+    let mut args = vec![
+        "rust_http_proxy".to_owned(),
+        "--host".to_owned(),
+        host.to_owned(),
+        "-p".to_owned(),
+        cfg.port.to_string(),
+        "--mitm-db-file".to_owned(),
+        cfg.db_file.trim().to_owned(),
+    ];
+    // Optional Web /mitm credentials: leave empty to keep HTTP /mitm locked (401) while
+    // desktop manages MITM directly in memory.
+    let web_user = cfg.username.trim();
+    if !web_user.is_empty() && !cfg.password.is_empty() {
+        args.push("--mitm-users".to_owned());
+        args.push(format!("{web_user}:{}", cfg.password));
+    }
+    if !cfg.ca_cert_path.trim().is_empty() && !cfg.ca_key_path.trim().is_empty() {
+        args.push("--mitm-ca-cert".to_owned());
+        args.push(cfg.ca_cert_path.trim().to_owned());
+        args.push("--mitm-ca-key".to_owned());
+        args.push(cfg.ca_key_path.trim().to_owned());
+    }
+    let forward_bypass_url = cfg.forward_bypass_url.trim();
+    if !forward_bypass_url.is_empty() {
+        args.push("--forward-bypass-url".to_owned());
+        args.push(forward_bypass_url.to_owned());
+    }
+    args
+}
+
 pub fn stop_local_proxy() {
     let _ = crate::system_proxy::disable();
     let _ = take_and_shutdown();
@@ -293,6 +290,34 @@ mod tests {
     }
 
     #[test]
+    fn build_proxy_args_includes_forward_bypass_url_when_configured() {
+        let mut cfg = LocalProxyConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 7788,
+            username: String::new(),
+            password: String::new(),
+            ca_cert_path: String::new(),
+            ca_key_path: String::new(),
+            db_file: "/tmp/mitm.sqlite3".to_owned(),
+            forward_bypass_url: String::new(),
+        };
+        let without_bypass = build_proxy_args(&cfg, "127.0.0.1");
+        assert!(!without_bypass.iter().any(|a| a == "--forward-bypass-url"));
+        assert!(!without_bypass.iter().any(|a| a == "--mitm-dump"));
+        assert!(!without_bypass.iter().any(|a| a == "--mitm-domain-suffix"));
+        Param::try_parse_from(&without_bypass).expect("parse args without forward bypass");
+
+        cfg.forward_bypass_url = "  https://user:p%40ss@parent.example.com:8443  ".to_owned();
+        let with_bypass = build_proxy_args(&cfg, "127.0.0.1");
+        let idx = with_bypass
+            .iter()
+            .position(|a| a == "--forward-bypass-url")
+            .expect("expected --forward-bypass-url flag");
+        assert_eq!(with_bypass[idx + 1], "https://user:p%40ss@parent.example.com:8443");
+        Param::try_parse_from(&with_bypass).expect("parse args with forward bypass");
+    }
+
+    #[test]
     fn restart_on_same_port_keeps_new_instance_registered() {
         let dir = std::env::temp_dir().join(format!("mitm-desktop-restart-{}", std::process::id()));
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
@@ -304,15 +329,14 @@ mod tests {
             ca_cert_path: String::new(),
             ca_key_path: String::new(),
             db_file: dir.join("mitm.sqlite3").display().to_string(),
-            domain_suffixes: String::new(),
-            force_dump: false,
+            forward_bypass_url: String::new(),
         };
 
         start_local_proxy(&cfg).unwrap();
         assert!(wait_until_listening(port), "first instance never started listening");
 
         let next = LocalProxyConfig {
-            force_dump: true,
+            forward_bypass_url: "http://127.0.0.1:7890".to_owned(),
             ..cfg.clone()
         };
         crate::runtime::runtime()

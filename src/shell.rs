@@ -43,9 +43,11 @@ actions!(
 #[cfg(target_os = "macos")]
 fn default_keybindings() -> Vec<KeyBinding> {
     vec![
-        KeyBinding::new("cmd-q", QuitApp, None),
         KeyBinding::new("cmd-h", HideApp, None),
         KeyBinding::new("cmd-w", HideToTray, None),
+        // Map Cmd+Q to the same hide-to-tray behavior as Cmd+W on macOS so accidental presses
+        // never stop the resident proxy; quitting is done explicitly from the menu bar tray icon.
+        KeyBinding::new("cmd-q", HideToTray, None),
         KeyBinding::new("cmd-m", MinimizeWindow, None),
         KeyBinding::new("ctrl-cmd-f", ToggleFullscreen, None),
         KeyBinding::new("cmd-,", OpenConnections, None),
@@ -185,7 +187,11 @@ pub fn install_native_menus(cx: &mut App) {
         cx.defer(|cx| handle_tray_action(TrayAction::ToggleSystemProxy, cx));
     });
 
-    cx.set_menus(vec![
+    cx.set_menus(app_menus());
+}
+
+fn app_menus() -> Vec<Menu> {
+    vec![
         Menu::new("MITM Desktop").items([
             MenuItem::action("打开主窗口", ShowMainWindow),
             MenuItem::action("连接…", OpenConnections),
@@ -193,8 +199,7 @@ pub fn install_native_menus(cx: &mut App) {
             MenuItem::separator(),
             #[cfg(target_os = "macos")]
             MenuItem::action("隐藏 MITM Desktop", HideApp),
-            #[cfg(target_os = "macos")]
-            MenuItem::separator(),
+            #[cfg(not(target_os = "macos"))]
             MenuItem::action("退出 MITM Desktop", QuitApp),
         ]),
         Menu::new("编辑").items([
@@ -226,7 +231,7 @@ pub fn install_native_menus(cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action("打开主窗口", ShowMainWindow),
         ]),
-    ]);
+    ]
 }
 
 pub fn build_tray_snapshot(cx: &App) -> TraySnapshot {
@@ -662,5 +667,33 @@ mod tests {
                 "expected '{key}' shortcut without Shift modifier"
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_cmd_q_maps_to_hide_to_tray_and_app_menu_has_no_quit() {
+        let bindings = default_keybindings();
+        let cmd_q = bindings
+            .iter()
+            .find(|b| {
+                b.keystrokes().len() == 1 && b.keystrokes()[0].key() == "q" && b.keystrokes()[0].modifiers().platform
+            })
+            .expect("expected cmd-q binding on macOS");
+        assert!(cmd_q.action().partial_eq(&HideToTray), "cmd-q should map to HideToTray");
+
+        let hide_keys: Vec<&str> = bindings
+            .iter()
+            .filter(|b| b.action().partial_eq(&HideToTray))
+            .map(|b| b.keystrokes()[0].key())
+            .collect();
+        assert_eq!(hide_keys, vec!["w", "q"]);
+
+        let has_menu_quit = app_menus().into_iter().any(|menu| {
+            menu.items.into_iter().any(|item| match item {
+                MenuItem::Action { action, .. } => action.partial_eq(&QuitApp),
+                _ => false,
+            })
+        });
+        assert!(!has_menu_quit, "macOS app menu should not expose QuitApp");
     }
 }
