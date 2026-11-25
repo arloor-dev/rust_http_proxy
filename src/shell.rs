@@ -262,19 +262,9 @@ pub fn build_tray_snapshot(cx: &App) -> TraySnapshot {
     };
 
     let status_line = if lp.running {
-        match sys_state {
-            SystemProxyState::Active => format!("● 内置代理 {}（系统代理已接管）", lp.listen_addr),
-            SystemProxyState::Inactive => format!("● 内置代理 {}（系统代理未生效）", lp.listen_addr),
-            SystemProxyState::Off => format!("● 内置代理 {}", lp.listen_addr),
-        }
+        format!("● 内置代理 {}", lp.listen_addr)
     } else if !conn_origin.is_empty() {
-        match sys_state {
-            SystemProxyState::Active => format!("○ 远程连接 {conn_origin}（系统代理已接管）"),
-            SystemProxyState::Inactive => format!("○ 远程连接 {conn_origin}（系统代理未生效）"),
-            SystemProxyState::Off => format!("○ 远程连接 {conn_origin}"),
-        }
-    } else if sys_state == SystemProxyState::Inactive {
-        "○ 内置代理未启动（系统代理未生效）".to_owned()
+        format!("○ 远程连接 {conn_origin}")
     } else {
         "○ 内置代理未启动".to_owned()
     };

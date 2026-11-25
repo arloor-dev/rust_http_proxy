@@ -79,13 +79,8 @@ impl TrayController {
             CheckMenuItem::with_id(id_local_proxy.clone(), "内置代理", true, initial.local_proxy_running, None);
         let connections_item = MenuItem::with_id(id_connections.clone(), "连接…", true, None);
         let preferences_item = MenuItem::with_id(id_preferences.clone(), "设置…", true, settings_accelerator());
-        let autostart_item = CheckMenuItem::with_id(
-            id_autostart.clone(),
-            "登录系统时自动启动（静默驻留）",
-            true,
-            initial.autostart_enabled,
-            None,
-        );
+        let autostart_item =
+            CheckMenuItem::with_id(id_autostart.clone(), "自动启动", true, initial.autostart_enabled, None);
 
         let quit_item = MenuItem::with_id(id_quit.clone(), "退出 MITM Desktop", true, quit_accelerator());
 
