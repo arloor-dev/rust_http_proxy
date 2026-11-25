@@ -1,5 +1,7 @@
 //! Cross-platform native menu bar (macOS) / system tray (Windows & Linux) icon and menu.
 
+use std::cell::Cell;
+
 use anyhow::{Context, Result};
 use tokio::sync::mpsc;
 use tray_icon::menu::accelerator::Accelerator;
@@ -32,11 +34,16 @@ pub struct TraySnapshot {
 }
 
 pub struct TrayController {
-    _tray: TrayIcon,
+    tray: TrayIcon,
     #[cfg(target_os = "macos")]
     menu: Menu,
     #[cfg(target_os = "macos")]
     system_proxy_menu_index: isize,
+    #[cfg(not(target_os = "macos"))]
+    active_icon: Icon,
+    #[cfg(not(target_os = "macos"))]
+    inactive_icon: Icon,
+    icon_active: Cell<Option<bool>>,
     status_item: MenuItem,
     capture_item: CheckMenuItem,
     system_proxy_item: CheckMenuItem,
@@ -97,7 +104,12 @@ impl TrayController {
         #[cfg(target_os = "macos")]
         let menu_handle = menu.clone();
 
-        let (icon, _is_template) = build_tray_icon()?;
+        let initial_icon_active = is_tray_icon_active(initial.system_proxy_state);
+        #[cfg(not(target_os = "macos"))]
+        let active_icon = build_tray_icon(true)?;
+        #[cfg(not(target_os = "macos"))]
+        let inactive_icon = build_tray_icon(false)?;
+
         let mut builder = TrayIconBuilder::new()
             .with_id("mitm-desktop-tray")
             .with_menu(Box::new(menu))
@@ -105,11 +117,17 @@ impl TrayController {
 
         #[cfg(target_os = "macos")]
         {
+            let icon = build_tray_icon(initial_icon_active)?;
             builder = builder.with_icon_templated(icon).with_menu_on_left_click(true);
         }
         #[cfg(not(target_os = "macos"))]
         {
-            builder = builder.with_icon(icon).with_menu_on_left_click(false);
+            let initial_icon = if initial_icon_active {
+                active_icon.clone()
+            } else {
+                inactive_icon.clone()
+            };
+            builder = builder.with_icon(initial_icon).with_menu_on_left_click(false);
         }
 
         let tray = builder.build().context("创建系统菜单栏/托盘图标失败")?;
@@ -159,11 +177,19 @@ impl TrayController {
         }));
 
         let controller = Self {
-            _tray: tray,
+            tray,
             #[cfg(target_os = "macos")]
             menu: menu_handle,
             #[cfg(target_os = "macos")]
             system_proxy_menu_index,
+            #[cfg(not(target_os = "macos"))]
+            active_icon,
+            #[cfg(not(target_os = "macos"))]
+            inactive_icon,
+            #[cfg(target_os = "macos")]
+            icon_active: Cell::new(None),
+            #[cfg(not(target_os = "macos"))]
+            icon_active: Cell::new(Some(initial_icon_active)),
             status_item,
             capture_item,
             system_proxy_item,
@@ -179,7 +205,7 @@ impl TrayController {
         self.capture_item.set_enabled(!snapshot.capture_locked);
         self.apply_system_proxy_state(snapshot.system_proxy_state);
         self.autostart_item.set_checked(snapshot.autostart_enabled);
-        let _ = self._tray.set_tooltip(Some(&snapshot.status_line));
+        let _ = self.tray.set_tooltip(Some(&snapshot.status_line));
     }
 
     fn apply_system_proxy_state(&self, state: SystemProxyState) {
@@ -187,7 +213,26 @@ impl TrayController {
         self.system_proxy_item.set_checked(state == SystemProxyState::Active);
         #[cfg(target_os = "macos")]
         set_macos_menu_item_state(&self.menu, self.system_proxy_menu_index, state);
+        self.apply_tray_icon_state(is_tray_icon_active(state));
     }
+
+    fn apply_tray_icon_state(&self, active: bool) {
+        if self.icon_active.get() == Some(active) {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        set_macos_tray_appears_disabled(&self.tray, !active);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let icon = if active { &self.active_icon } else { &self.inactive_icon };
+            let _ = self.tray.set_icon(Some(icon.clone()));
+        }
+        self.icon_active.set(Some(active));
+    }
+}
+
+fn is_tray_icon_active(state: SystemProxyState) -> bool {
+    state == SystemProxyState::Active
 }
 
 fn system_proxy_label(state: SystemProxyState) -> &'static str {
@@ -223,6 +268,23 @@ fn set_macos_menu_item_state(menu: &Menu, index: isize, state: SystemProxyState)
             SystemProxyState::Active => NSControlStateValueOn,
         };
         item.setState(value);
+    }
+}
+
+/// Mirror Surge's menu bar visual semantics: dim the template status icon to light gray
+/// via AppKit's `NSStatusBarButton.appearsDisabled` whenever system proxy takeover is not
+/// effectively active, while keeping clicks and the menu fully responsive.
+#[cfg(target_os = "macos")]
+fn set_macos_tray_appears_disabled(tray: &TrayIcon, appears_disabled: bool) {
+    use objc2_foundation::MainThreadMarker;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    if let Some(status_item) = tray.ns_status_item()
+        && let Some(button) = status_item.button(mtm)
+    {
+        button.setAppearsDisabled(appears_disabled);
     }
 }
 
@@ -292,17 +354,25 @@ fn quit_accelerator() -> Option<Accelerator> {
     }
 }
 
+const TRAY_ICON_SIZE: usize = 36;
+
 /// Generate a crisp 36x36 tray emblem in RGBA:
-/// - macOS: monochrome black template glyph (macOS automatically tints light/dark).
-/// - Windows/Linux: teal rounded badge with white "M" node glyph matching the extension icon.
-fn build_tray_icon() -> Result<(Icon, bool)> {
-    const SIZE: usize = 36;
-    let mut rgba = vec![0u8; SIZE * SIZE * 4];
-    let is_macos = cfg!(target_os = "macos");
+/// - macOS: monochrome black template glyph (macOS automatically tints light/dark, and
+///   `NSStatusBarButton.appearsDisabled` dims it to light gray when system proxy is inactive).
+/// - Windows/Linux: teal rounded badge when actively taking over system proxy, or light gray
+///   muted badge when inactive/off.
+fn build_tray_icon(active: bool) -> Result<Icon> {
+    let rgba = build_tray_icon_rgba(cfg!(target_os = "macos"), active);
+    Icon::from_rgba(rgba, TRAY_ICON_SIZE as u32, TRAY_ICON_SIZE as u32).context("生成托盘图标失败")
+}
+
+fn build_tray_icon_rgba(is_macos: bool, active: bool) -> Vec<u8> {
+    let size = TRAY_ICON_SIZE;
+    let mut rgba = vec![0u8; size * size * 4];
 
     let mut set_px = |x: usize, y: usize, r: u8, g: u8, b: u8, a: u8| {
-        if x < SIZE && y < SIZE {
-            let idx = (y * SIZE + x) * 4;
+        if x < size && y < size {
+            let idx = (y * size + x) * 4;
             rgba[idx] = r;
             rgba[idx + 1] = g;
             rgba[idx + 2] = b;
@@ -310,12 +380,20 @@ fn build_tray_icon() -> Result<(Icon, bool)> {
         }
     };
 
+    let (bg_r, bg_g, bg_b) = if active {
+        // Teal/emerald rounded pill for active Windows/Linux tray
+        (15u8, 118u8, 110u8)
+    } else {
+        // Light gray muted pill when not actively taking over the system proxy
+        (148u8, 163u8, 184u8)
+    };
+
     // Draw rounded badge background on non-macOS, or rounded outline frame on macOS template.
-    let center = (SIZE as f32 - 1.0) / 2.0;
+    let center = (size as f32 - 1.0) / 2.0;
     let half = 15.0f32;
     let radius = 5.0f32;
-    for y in 0..SIZE {
-        for x in 0..SIZE {
+    for y in 0..size {
+        for x in 0..size {
             let dx = (x as f32 - center).abs() - (half - radius);
             let dy = (y as f32 - center).abs() - (half - radius);
             let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius;
@@ -326,8 +404,7 @@ fn build_tray_icon() -> Result<(Icon, bool)> {
                     set_px(x, y, 0, 0, 0, alpha);
                 }
             } else if dist <= 0.0 {
-                // Teal/emerald rounded pill for Windows/Linux tray
-                set_px(x, y, 15, 118, 110, 255);
+                set_px(x, y, bg_r, bg_g, bg_b, 255);
             }
         }
     }
@@ -335,8 +412,10 @@ fn build_tray_icon() -> Result<(Icon, bool)> {
     // Draw bold geometric "M" glyph inside the icon.
     let (fr, fg, fb) = if is_macos {
         (0u8, 0u8, 0u8)
-    } else {
+    } else if active {
         (255u8, 255u8, 255u8)
+    } else {
+        (241u8, 245u8, 249u8)
     };
     let top = 9usize;
     let bottom = 27usize;
@@ -368,8 +447,7 @@ fn build_tray_icon() -> Result<(Icon, bool)> {
         }
     }
 
-    let icon = Icon::from_rgba(rgba, SIZE as u32, SIZE as u32).context("生成托盘图标失败")?;
-    Ok((icon, is_macos))
+    rgba
 }
 
 #[cfg(test)]
@@ -378,7 +456,27 @@ mod tests {
 
     #[test]
     fn builds_tray_icon_pixels() {
-        let (_, _) = build_tray_icon().unwrap();
+        let _ = build_tray_icon(true).unwrap();
+        let _ = build_tray_icon(false).unwrap();
+    }
+
+    #[test]
+    fn tray_icon_active_only_when_system_proxy_is_effective() {
+        assert!(is_tray_icon_active(SystemProxyState::Active));
+        assert!(!is_tray_icon_active(SystemProxyState::Inactive));
+        assert!(!is_tray_icon_active(SystemProxyState::Off));
+    }
+
+    #[test]
+    fn non_macos_inactive_tray_icon_uses_muted_gray_badge() {
+        let active = build_tray_icon_rgba(false, true);
+        let inactive = build_tray_icon_rgba(false, false);
+        assert_ne!(active, inactive);
+
+        // Background corner inside the rounded badge (x=6, y=6) is teal when active and gray when inactive.
+        let idx = (6 * TRAY_ICON_SIZE + 6) * 4;
+        assert_eq!(&active[idx..idx + 4], &[15, 118, 110, 255]);
+        assert_eq!(&inactive[idx..idx + 4], &[148, 163, 184, 255]);
     }
 
     #[cfg(target_os = "macos")]
