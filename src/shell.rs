@@ -1,6 +1,6 @@
 //! Desktop shell lifecycle coordinator:
 //! - Single-process menu bar (macOS) / system tray (Windows & Linux) residency
-//! - Native application menus and keyboard shortcuts (Cmd+W hide, Cmd+Q quit, Cmd+, settings)
+//! - Native application menus and keyboard shortcuts (Cmd/Ctrl+W hide, Cmd/Ctrl+, settings)
 //! - Bridging tray actions to the live GPUI window or directly to the in-process proxy when hidden
 
 #[cfg(target_os = "macos")]
@@ -22,7 +22,6 @@ use crate::ui::app::MitmDesktopApp;
 actions!(
     mitm_desktop,
     [
-        QuitApp,
         HideApp,
         HideToTray,
         MinimizeWindow,
@@ -65,7 +64,8 @@ fn default_keybindings() -> Vec<KeyBinding> {
 #[cfg(not(target_os = "macos"))]
 fn default_keybindings() -> Vec<KeyBinding> {
     vec![
-        KeyBinding::new("ctrl-q", QuitApp, None),
+        // Do not bind Ctrl+Q to quit so accidental presses never stop the resident proxy;
+        // quitting is done explicitly from the system tray icon (or `--quit`).
         KeyBinding::new("ctrl-w", HideToTray, None),
         KeyBinding::new("f11", ToggleFullscreen, None),
         KeyBinding::new("ctrl-,", OpenPreferences, None),
@@ -119,9 +119,6 @@ fn with_app_deferred(
 pub fn install_native_menus(cx: &mut App) {
     cx.bind_keys(default_keybindings());
 
-    cx.on_action(|_: &QuitApp, cx| {
-        cx.defer(request_quit);
-    });
     cx.on_action(|_: &HideApp, cx| {
         cx.hide();
     });
@@ -196,11 +193,10 @@ fn app_menus() -> Vec<Menu> {
             MenuItem::action("打开主窗口", ShowMainWindow),
             MenuItem::action("连接…", OpenConnections),
             MenuItem::action("设置…", OpenPreferences),
+            #[cfg(target_os = "macos")]
             MenuItem::separator(),
             #[cfg(target_os = "macos")]
             MenuItem::action("隐藏 MITM Desktop", HideApp),
-            #[cfg(not(target_os = "macos"))]
-            MenuItem::action("退出 MITM Desktop", QuitApp),
         ]),
         Menu::new("编辑").items([
             MenuItem::os_action("撤销", gpui_component::input::Undo, OsAction::Undo),
@@ -728,7 +724,7 @@ mod tests {
             .iter()
             .map(|b| b.keystrokes().iter().map(|k| k.key()).collect::<Vec<_>>().join(" "))
             .collect();
-        for expected in ["q", "w", ",", "r", "f", "k", "s", "l", "p"] {
+        for expected in ["w", ",", "r", "f", "k", "s", "l", "p"] {
             assert!(keys.iter().any(|k| k == expected), "missing expected shortcut key '{expected}' in {keys:?}");
         }
         for key in ["s", "l", "p"] {
@@ -746,9 +742,20 @@ mod tests {
         assert!(comma.action().partial_eq(&OpenPreferences), "Cmd/Ctrl+, should open Settings (OpenPreferences)");
     }
 
+    #[test]
+    fn app_menu_never_exposes_quit() {
+        let has_menu_quit = app_menus().into_iter().any(|menu| {
+            menu.items.into_iter().any(|item| match item {
+                MenuItem::Action { name, .. } => name.starts_with("退出") || name.contains("Quit"),
+                _ => false,
+            })
+        });
+        assert!(!has_menu_quit, "app menu should not expose a quit item");
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_cmd_q_maps_to_hide_to_tray_and_app_menu_has_no_quit() {
+    fn macos_cmd_q_maps_to_hide_to_tray() {
         let bindings = default_keybindings();
         let cmd_q = bindings
             .iter()
@@ -764,14 +771,14 @@ mod tests {
             .map(|b| b.keystrokes()[0].key())
             .collect();
         assert_eq!(hide_keys, vec!["w", "q"]);
+    }
 
-        let has_menu_quit = app_menus().into_iter().any(|menu| {
-            menu.items.into_iter().any(|item| match item {
-                MenuItem::Action { action, .. } => action.partial_eq(&QuitApp),
-                _ => false,
-            })
-        });
-        assert!(!has_menu_quit, "macOS app menu should not expose QuitApp");
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn non_macos_does_not_bind_ctrl_q() {
+        let bindings = default_keybindings();
+        let has_q = bindings.iter().any(|b| b.keystrokes().iter().any(|k| k.key() == "q"));
+        assert!(!has_q, "non-macOS should not bind Ctrl+Q to quit");
     }
 
     #[test]
