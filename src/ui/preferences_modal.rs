@@ -311,32 +311,18 @@ impl Render for PreferencesView {
                         muted,
                         cx.listener(|this, checked, _, cx| this.set_system_proxy(*checked, cx)),
                     )))
-                    .child(
-                        pref_section("启动与常驻", border)
-                            .child(pref_switch_row(
-                                "pref-login-autostart",
-                                format!("登录系统时自动启动（静默驻留{tray_word}）"),
-                                if cfg!(target_os = "windows") {
-                                    "写入当前用户的 Run 注册表项"
-                                } else {
-                                    "写入用户级 LaunchAgent"
-                                },
-                                native_os::is_autostart_enabled(),
-                                muted,
-                                cx.listener(|this, checked, _, cx| this.set_login_autostart(*checked, cx)),
-                            ))
-                            .child(pref_switch_row(
-                                "pref-autostart-lp",
-                                "打开应用时自动启动内置代理",
-                                "无需每次手动启动，打开应用即可抓包",
-                                self.config.auto_start_local_proxy,
-                                muted,
-                                cx.listener(|this, checked, _, cx| {
-                                    this.config.auto_start_local_proxy = *checked;
-                                    this.save(cx);
-                                }),
-                            )),
-                    )
+                    .child(pref_section("启动与常驻", border).child(pref_switch_row(
+                        "pref-login-autostart",
+                        format!("登录系统时自动启动（静默驻留{tray_word}）"),
+                        if cfg!(target_os = "windows") {
+                            "写入当前用户的 Run 注册表项"
+                        } else {
+                            "写入用户级 LaunchAgent"
+                        },
+                        native_os::is_autostart_enabled(),
+                        muted,
+                        cx.listener(|this, checked, _, cx| this.set_login_autostart(*checked, cx)),
+                    )))
                     .child(pref_section("凭据", border).child(pref_switch_row(
                         "pref-use-keychain",
                         keychain_label,

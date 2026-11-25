@@ -286,7 +286,6 @@ pub fn build_tray_snapshot(cx: &App) -> TraySnapshot {
         system_proxy_state: sys_state,
         local_proxy_running: lp.running,
         autostart_enabled: autostart,
-        auto_start_local_proxy: cfg.auto_start_local_proxy,
     }
 }
 
@@ -703,16 +702,6 @@ pub fn handle_tray_action(action: TrayAction, cx: &mut App) {
             notify_open_app(cx, |this, _, cx| {
                 this.refresh_preferences_from_shell(cx);
             });
-            sync_tray(cx);
-        }
-        TrayAction::ToggleAutoStartLocalProxy => {
-            let mut cfg = profiles::load_config();
-            cfg.auto_start_local_proxy = !cfg.auto_start_local_proxy;
-            if profiles::save_config(&cfg).is_ok() {
-                notify_open_app(cx, move |this, _, cx| {
-                    this.sync_config_from_shell(cfg, cx);
-                });
-            }
             sync_tray(cx);
         }
         TrayAction::Quit => {

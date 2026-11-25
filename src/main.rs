@@ -49,8 +49,7 @@ fn main() {
     }
     let config = profiles::load_config();
 
-    if config.auto_start_local_proxy
-        && local_proxy::start_local_proxy(&config.local_proxy).is_ok()
+    if local_proxy::start_local_proxy(&config.local_proxy).is_ok()
         && config.system_proxy_enabled
         && let Some((host, port)) = local_proxy::active_host_port()
     {

@@ -148,8 +148,6 @@ pub struct AppConfig {
     pub local_proxy: LocalProxyConfig,
     #[serde(default)]
     pub dark_mode: bool,
-    #[serde(default = "default_true")]
-    pub auto_start_local_proxy: bool,
     /// Persistent preference for "接管系统代理": whenever the built-in proxy starts, it
     /// automatically takes over the OS system proxy, and restores it on stop/exit.
     #[serde(default, alias = "auto_enable_system_proxy")]
@@ -168,7 +166,6 @@ impl Default for AppConfig {
             use_local_proxy: true,
             local_proxy: LocalProxyConfig::default(),
             dark_mode: false,
-            auto_start_local_proxy: true,
             system_proxy_enabled: false,
             use_system_keychain: false,
             font_scales: FontScales::default(),
@@ -608,7 +605,6 @@ mod tests {
             r#"{"active_profile_id":"","profiles":[],"auto_start_local_proxy":false,"auto_enable_system_proxy":true}"#,
         )
         .unwrap();
-        assert!(!cfg.auto_start_local_proxy);
         assert!(cfg.system_proxy_enabled);
     }
 }

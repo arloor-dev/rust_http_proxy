@@ -5,7 +5,7 @@ use tokio::sync::mpsc;
 use tray_icon::menu::accelerator::Accelerator;
 #[cfg(target_os = "macos")]
 use tray_icon::menu::accelerator::{Code, Modifiers};
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::system_proxy::SystemProxyState;
@@ -20,7 +20,6 @@ pub enum TrayAction {
     OpenConnections,
     OpenPreferences,
     ToggleAutostart,
-    ToggleAutoStartLocalProxy,
     Quit,
 }
 
@@ -32,7 +31,6 @@ pub struct TraySnapshot {
     pub system_proxy_state: SystemProxyState,
     pub local_proxy_running: bool,
     pub autostart_enabled: bool,
-    pub auto_start_local_proxy: bool,
 }
 
 pub struct TrayController {
@@ -46,7 +44,6 @@ pub struct TrayController {
     system_proxy_item: CheckMenuItem,
     local_proxy_item: CheckMenuItem,
     autostart_item: CheckMenuItem,
-    auto_start_local_proxy_item: CheckMenuItem,
 }
 
 impl TrayController {
@@ -59,7 +56,6 @@ impl TrayController {
         let id_connections = MenuId::new("mitm.connections");
         let id_preferences = MenuId::new("mitm.preferences");
         let id_autostart = MenuId::new("mitm.autostart");
-        let id_auto_local_proxy = MenuId::new("mitm.auto_local_proxy");
         let id_quit = MenuId::new("mitm.quit");
 
         let status_item = MenuItem::with_id("mitm.status", &initial.status_line, false, None);
@@ -90,16 +86,6 @@ impl TrayController {
             initial.autostart_enabled,
             None,
         );
-        let auto_start_local_proxy_item = CheckMenuItem::with_id(
-            id_auto_local_proxy.clone(),
-            "打开应用时自动启动内置代理",
-            true,
-            initial.auto_start_local_proxy,
-            None,
-        );
-        let auto_submenu = Submenu::with_id("mitm.auto_menu", "自动启动", true);
-        auto_submenu.append(&autostart_item)?;
-        auto_submenu.append(&auto_start_local_proxy_item)?;
 
         let quit_item = MenuItem::with_id(id_quit.clone(), "退出 MITM Desktop", true, quit_accelerator());
 
@@ -114,9 +100,9 @@ impl TrayController {
         menu.append(&system_proxy_item)?;
         menu.append(&local_proxy_item)?;
         menu.append(&PredefinedMenuItem::separator())?;
-        menu.append(&auto_submenu)?;
         menu.append(&connections_item)?;
         menu.append(&preferences_item)?;
+        menu.append(&autostart_item)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&quit_item)?;
 
@@ -159,8 +145,6 @@ impl TrayController {
                 Some(TrayAction::OpenPreferences)
             } else if event.id == id_autostart {
                 Some(TrayAction::ToggleAutostart)
-            } else if event.id == id_auto_local_proxy {
-                Some(TrayAction::ToggleAutoStartLocalProxy)
             } else if event.id == id_quit {
                 Some(TrayAction::Quit)
             } else {
@@ -199,7 +183,6 @@ impl TrayController {
             system_proxy_item,
             local_proxy_item,
             autostart_item,
-            auto_start_local_proxy_item,
         };
         controller.apply_system_proxy_state(initial.system_proxy_state);
         Ok((controller, rx))
@@ -212,8 +195,6 @@ impl TrayController {
         self.apply_system_proxy_state(snapshot.system_proxy_state);
         self.local_proxy_item.set_checked(snapshot.local_proxy_running);
         self.autostart_item.set_checked(snapshot.autostart_enabled);
-        self.auto_start_local_proxy_item
-            .set_checked(snapshot.auto_start_local_proxy);
         let _ = self._tray.set_tooltip(Some(&snapshot.status_line));
     }
 
