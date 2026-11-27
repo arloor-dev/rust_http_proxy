@@ -12,7 +12,7 @@ mod windows {
     pub fn embed_resources() {
         let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
         let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
-        let icons_dir = manifest_dir.join("..").join("mitm-ui").join("extension").join("icons");
+        let icons_dir = manifest_dir.join("assets").join("icons");
         println!("cargo:rerun-if-changed={}", icons_dir.display());
 
         let ico_path = out_dir.join("mitm-desktop.ico");

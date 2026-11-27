@@ -3,7 +3,7 @@
   Package (and optionally install) mitm-desktop on Windows.
 
 .DESCRIPTION
-  Default:     build release and produce mitm-desktop\dist\MITM Desktop\mitm-desktop.exe plus a zip.
+  Default:     build release and produce dist\MITM Desktop\mitm-desktop.exe plus a zip.
   -Install:    also install for the current user (no admin needed):
                  %LOCALAPPDATA%\Programs\MITM Desktop\mitm-desktop.exe
                  Start Menu + Desktop shortcuts, "Apps & features" uninstall entry.
@@ -12,7 +12,7 @@
                User data (%LOCALAPPDATA%\rust-http-proxy-mitm, %APPDATA%\rust-http-proxy-mitm) is kept.
 
 .EXAMPLE
-  powershell -ExecutionPolicy Bypass -File mitm-desktop\scripts\package-windows.ps1 -Install
+  powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -Install
 #>
 [CmdletBinding()]
 param(
@@ -76,8 +76,7 @@ if ($Uninstall) {
     return
 }
 
-$RootDir = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
-$CrateDir = Join-Path $RootDir 'mitm-desktop'
+$CrateDir = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $Version = (Select-String -Path (Join-Path $CrateDir 'Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"' |
     Select-Object -First 1).Matches[0].Groups[1].Value
 $DistDir = Join-Path $CrateDir 'dist'
@@ -127,7 +126,7 @@ $props = @{
     DisplayIcon     = "$installedExe,0"
     InstallLocation = $InstallDir
     UninstallString = $uninstallCmd
-    URLInfoAbout    = 'https://github.com/arloor/rust_http_proxy'
+    URLInfoAbout    = 'https://github.com/arloor/mitm-desktop'
 }
 foreach ($name in $props.Keys) {
     New-ItemProperty -Path $UninstallKey -Name $name -Value $props[$name] -PropertyType String -Force | Out-Null

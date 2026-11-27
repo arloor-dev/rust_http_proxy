@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.90.0"
 license = "Apache-2.0 OR BSD-2-Clause"
 description = "GPUI native desktop client for rust_http_proxy MITM management"
+repository = "https://github.com/arloor/mitm-desktop"
 
 [dependencies]
 gpui = { package = "gpui-pre", version = "=0.3.14" }
@@ -18,7 +19,7 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", features =
 gpui-component = { version = "0.11.0", features = ["tree-sitter"] }
 gpui-kit-assets = "0.11.0"
 
-rust_http_proxy = { path = "../rust_http_proxy", default-features = false, features = [
+rust_http_proxy = { git = "https://github.com/arloor/rust_http_proxy", branch = "master", default-features = false, features = [
     "aws_lc_rs",
 ] }
 clap = { version = "4.6", features = ["derive"] }

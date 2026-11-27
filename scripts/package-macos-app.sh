@@ -2,20 +2,20 @@
 set -euo pipefail
 
 # Package mitm-desktop into a native macOS .app bundle:
-#   mitm-desktop/dist/MITM Desktop.app
+#   dist/MITM Desktop.app
 # Uses only built-in macOS tools (sips, iconutil) plus Cargo.
 
-ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="MITM Desktop"
 BUNDLE_ID="dev.arloor.rust-http-proxy.mitm-desktop"
-VERSION="$(grep -m1 '^version' "$ROOT_DIR/mitm-desktop/Cargo.toml" | sed -E 's/.*"([^"]+)".*/\1/')"
-DIST_DIR="$ROOT_DIR/mitm-desktop/dist"
+VERSION="$(grep -m1 '^version' "$ROOT_DIR/Cargo.toml" | sed -E 's/.*"([^"]+)".*/\1/')"
+DIST_DIR="$ROOT_DIR/dist"
 APP_DIR="$DIST_DIR/$APP_NAME.app"
 
 echo "==> Building mitm-desktop (release)..."
-cargo build --manifest-path "$ROOT_DIR/mitm-desktop/Cargo.toml" --release
+cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --release
 
-BIN_PATH="$ROOT_DIR/mitm-desktop/target/release/mitm-desktop"
+BIN_PATH="$ROOT_DIR/target/release/mitm-desktop"
 if [[ ! -f "$BIN_PATH" ]]; then
   echo "error: release binary not found at $BIN_PATH" >&2
   exit 1
@@ -27,7 +27,7 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/mitm-desktop"
 chmod +x "$APP_DIR/Contents/MacOS/mitm-desktop"
 
-SRC_ICON="$ROOT_DIR/mitm-ui/extension/icons/icon-128.png"
+SRC_ICON="$ROOT_DIR/assets/icons/icon-128.png"
 if [[ -f "$SRC_ICON" ]] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
   ICONSET_DIR="$(mktemp -d)/AppIcon.iconset"
   mkdir -p "$ICONSET_DIR"
