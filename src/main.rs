@@ -15,7 +15,9 @@ mod sse;
 mod system_proxy;
 mod tray;
 mod ui;
+mod updater;
 mod url_groups;
+mod version;
 
 #[cfg(target_os = "macos")]
 use gpui::ActivationPolicy;
@@ -25,10 +27,21 @@ use gpui_kit_assets::Assets;
 use crate::shell::AppShellGlobal;
 use crate::single_instance::{InstanceRequest, Startup};
 use crate::tray::{TrayAction, TrayController};
+use crate::updater::UpdateStatus;
 
 fn main() {
-    let background_launch = std::env::args().any(|arg| arg == "--background");
-    let quit_request = std::env::args().any(|arg| arg == "--quit");
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().skip(1).any(|arg| arg == "-V") {
+        println!("mitm-desktop {}", version::APP_VERSION);
+        return;
+    }
+    if args.iter().skip(1).any(|arg| arg == "--version") {
+        println!("mitm-desktop {}", version::long_version());
+        return;
+    }
+
+    let background_launch = args.iter().skip(1).any(|arg| arg == "--background");
+    let quit_request = args.iter().skip(1).any(|arg| arg == "--quit");
     let instance_request = if quit_request {
         Some(InstanceRequest::Quit)
     } else if background_launch {
@@ -80,6 +93,8 @@ fn main() {
             main_window: None,
             app_entity: None,
             mirror: shell::TrayAppMirror::default(),
+            update_status: UpdateStatus::Idle,
+            update_in_flight: false,
             quitting: false,
         });
 
@@ -116,7 +131,33 @@ fn main() {
         }
 
         start_system_proxy_watcher(cx);
+        start_update_checker(cx);
     });
+}
+
+/// Periodically checks GitHub Releases for a newer version when `auto_check_updates` is enabled.
+fn start_update_checker(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        // Delay slightly after startup so the window and network stack settle first.
+        let _ = crate::runtime::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        })
+        .await;
+
+        loop {
+            let auto_enabled = profiles::load_config().auto_check_updates;
+            if auto_enabled {
+                cx.update(|cx| {
+                    shell::trigger_update_check(false, cx);
+                });
+            }
+            let _ = crate::runtime::spawn(async {
+                tokio::time::sleep(std::time::Duration::from_secs(6 * 60 * 60)).await;
+            })
+            .await;
+        }
+    })
+    .detach();
 }
 
 /// Periodically checks whether an active OS system proxy takeover was changed externally

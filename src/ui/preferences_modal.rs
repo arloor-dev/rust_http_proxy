@@ -8,12 +8,15 @@ use gpui_component::Sizable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::scroll::ScrollableElement as _;
 
+use crate::format::format_bytes;
 use crate::native_os;
 use crate::profiles::{self, AppConfig, FontArea, FontScales};
 use crate::shell;
 use crate::system_proxy;
 use crate::ui::pref_switch_row;
 use crate::ui::scaled::{modal_max_size, rpx};
+use crate::updater::{self, UpdateStatus};
+use crate::version;
 
 #[derive(Clone, Debug)]
 pub enum PreferencesEvent {
@@ -123,6 +126,242 @@ impl PreferencesView {
     fn reset_font_scales(&mut self, cx: &mut Context<Self>) {
         self.config.font_scales = FontScales::default();
         self.save(cx);
+    }
+
+    fn render_version_section(&self, border: gpui::Hsla, muted: gpui::Hsla, cx: &Context<Self>) -> gpui::Div {
+        let theme = cx.theme();
+        let primary = theme.primary;
+        let success = theme.success;
+        let danger = theme.danger;
+        let secondary = theme.secondary;
+        let status = shell::current_update_status(cx);
+
+        let is_busy = matches!(
+            status,
+            UpdateStatus::Checking | UpdateStatus::Downloading { .. } | UpdateStatus::Installing { .. }
+        );
+        let release_url = match &status {
+            UpdateStatus::Available(rel) | UpdateStatus::Downloading { release: rel, .. } => rel.html_url.clone(),
+            _ => updater::GITHUB_RELEASES_PAGE_URL.to_owned(),
+        };
+
+        let status_block = match &status {
+            UpdateStatus::Idle => div()
+                .text_xs()
+                .text_color(muted)
+                .child("点击「检查更新」获取 GitHub 最新正式版本"),
+            UpdateStatus::Checking => div().text_xs().text_color(primary).child("正在检查最新版本…"),
+            UpdateStatus::UpToDate { checked_at } => div()
+                .text_xs()
+                .text_color(success)
+                .child(format!("✓ 当前已是最新版本（检查时间 {checked_at}）")),
+            UpdateStatus::Available(rel) => {
+                let rel_for_install = rel.clone();
+                let preview = summarize_release_notes(&rel.body);
+                let size_hint = rel
+                    .asset
+                    .as_ref()
+                    .filter(|a| a.size > 0)
+                    .map(|a| format!(" · {}", format_bytes(a.size)))
+                    .unwrap_or_default();
+                let has_asset = rel.asset.is_some();
+                div()
+                    .p(px(10.))
+                    .rounded(px(6.))
+                    .bg(primary.opacity(0.08))
+                    .border_1()
+                    .border_color(primary.opacity(0.28))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(primary)
+                                    .child(format!("发现新版本 v{}{size_hint}", rel.version)),
+                            )
+                            .child(
+                                Button::new("pref-update-install")
+                                    .xsmall()
+                                    .primary()
+                                    .disabled(!has_asset)
+                                    .label(if has_asset {
+                                        "下载并安装"
+                                    } else {
+                                        "无当前架构包"
+                                    })
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        shell::trigger_update_install(rel_for_install.clone(), cx);
+                                    })),
+                            ),
+                    )
+                    .when(!preview.is_empty(), |el| el.child(div().text_xs().text_color(muted).child(preview)))
+            }
+            UpdateStatus::Downloading {
+                release,
+                downloaded,
+                total,
+            } => {
+                let (pct_label, ratio) = match total {
+                    Some(t) if *t > 0 => {
+                        let r = (*downloaded as f32 / *t as f32).clamp(0.0, 1.0);
+                        (
+                            format!(
+                                "正在下载 v{}：{} / {} ({:.0}%)",
+                                release.version,
+                                format_bytes(*downloaded),
+                                format_bytes(*t),
+                                r * 100.0
+                            ),
+                            r,
+                        )
+                    }
+                    _ => (format!("正在下载 v{}：{}…", release.version, format_bytes(*downloaded)), 0.0),
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(div().text_xs().text_color(primary).child(pct_label))
+                    .child(
+                        div()
+                            .h(px(6.))
+                            .w_full()
+                            .rounded(px(3.))
+                            .bg(secondary)
+                            .overflow_hidden()
+                            .child(div().h_full().w(gpui::relative(ratio)).bg(primary)),
+                    )
+            }
+            UpdateStatus::Installing { version: ver } => div()
+                .text_xs()
+                .text_color(primary)
+                .child(format!("正在安装 v{ver} 并重启应用…")),
+            UpdateStatus::ManualReady {
+                version: ver,
+                downloaded_path,
+                message,
+            } => {
+                let open_dir = downloaded_path.parent().unwrap_or(downloaded_path).to_path_buf();
+                div()
+                    .p(px(8.))
+                    .rounded(px(6.))
+                    .bg(success.opacity(0.10))
+                    .border_1()
+                    .border_color(success.opacity(0.30))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(success)
+                            .child(format!("v{ver} 安装包已校验并保存")),
+                    )
+                    .child(div().text_xs().text_color(muted).child(message.clone()))
+                    .child(
+                        div().flex().items_center().gap(px(6.)).child(
+                            Button::new("pref-update-open-dir")
+                                .xsmall()
+                                .outline()
+                                .label("打开所在目录")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Err(err) = updater::open_path_in_os(&open_dir) {
+                                        this.error = Some(err.to_string());
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                    )
+            }
+            UpdateStatus::Error { message } => div()
+                .p(px(8.))
+                .rounded(px(6.))
+                .bg(danger.opacity(0.10))
+                .text_xs()
+                .text_color(danger)
+                .child(message.clone()),
+        };
+
+        pref_section("版本与更新", border)
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(format!("MITM Desktop {}", version::display_tag())),
+                            )
+                            .child(div().text_xs().text_color(muted).child(format!(
+                                "commit {} · {} · {}",
+                                version::GIT_SHA,
+                                version::BUILD_TIME,
+                                version::TARGET
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                Button::new("pref-check-updates")
+                                    .xsmall()
+                                    .outline()
+                                    .loading(matches!(status, UpdateStatus::Checking))
+                                    .disabled(is_busy)
+                                    .label("检查更新")
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        shell::trigger_update_check(true, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("pref-open-releases")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Release")
+                                    .tooltip("在浏览器打开 GitHub Releases 页面")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Err(err) = updater::open_url_in_browser(&release_url) {
+                                            this.error = Some(err.to_string());
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    ),
+            )
+            .child(pref_switch_row(
+                "pref-auto-check-updates",
+                "启动及后台自动检查更新",
+                "启动后自动检查 GitHub 最新正式版，并在发现新版本时提示一键安装",
+                self.config.auto_check_updates,
+                muted,
+                cx.listener(|this, checked, _, cx| {
+                    this.config.auto_check_updates = *checked;
+                    this.save(cx);
+                }),
+            ))
+            .child(status_block)
     }
 
     fn render_font_scale_row(&self, area: FontArea, muted: gpui::Hsla, cx: &Context<Self>) -> gpui::Div {
@@ -363,8 +602,20 @@ impl Render for PreferencesView {
                                         ),
                                     ),
                             ),
-                    ),
+                    )
+                    .child(self.render_version_section(border, muted, cx)),
             )
+    }
+}
+
+fn summarize_release_notes(body: &str) -> String {
+    let lines: Vec<&str> = body.lines().map(str::trim).filter(|l| !l.is_empty()).take(4).collect();
+    let joined = lines.join("\n");
+    if joined.chars().count() > 260 {
+        let truncated: String = joined.chars().take(260).collect();
+        format!("{truncated}…")
+    } else {
+        joined
     }
 }
 

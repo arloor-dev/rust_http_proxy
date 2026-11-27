@@ -20,6 +20,7 @@ pub enum TrayAction {
     ToggleSystemProxy,
     OpenConnections,
     OpenPreferences,
+    CheckForUpdates,
     ToggleAutostart,
     Quit,
 }
@@ -31,6 +32,7 @@ pub struct TraySnapshot {
     pub capture_locked: bool,
     pub system_proxy_state: SystemProxyState,
     pub autostart_enabled: bool,
+    pub update_label: String,
 }
 
 pub struct TrayController {
@@ -48,6 +50,7 @@ pub struct TrayController {
     capture_item: CheckMenuItem,
     system_proxy_item: CheckMenuItem,
     autostart_item: CheckMenuItem,
+    update_item: MenuItem,
 }
 
 impl TrayController {
@@ -59,6 +62,7 @@ impl TrayController {
         let id_connections = MenuId::new("mitm.connections");
         let id_preferences = MenuId::new("mitm.preferences");
         let id_autostart = MenuId::new("mitm.autostart");
+        let id_update = MenuId::new("mitm.update");
         let id_quit = MenuId::new("mitm.quit");
 
         let status_item = MenuItem::with_id("mitm.status", &initial.status_line, false, None);
@@ -82,6 +86,12 @@ impl TrayController {
         let preferences_item = MenuItem::with_id(id_preferences.clone(), "设置…", true, settings_accelerator());
         let autostart_item =
             CheckMenuItem::with_id(id_autostart.clone(), "自动启动", true, initial.autostart_enabled, None);
+        let update_label = if initial.update_label.is_empty() {
+            "检查更新…"
+        } else {
+            &initial.update_label
+        };
+        let update_item = MenuItem::with_id(id_update.clone(), update_label, true, None);
 
         let quit_item = MenuItem::with_id(id_quit.clone(), "退出 MITM Desktop", true, quit_accelerator());
 
@@ -98,6 +108,7 @@ impl TrayController {
         menu.append(&connections_item)?;
         menu.append(&preferences_item)?;
         menu.append(&autostart_item)?;
+        menu.append(&update_item)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&quit_item)?;
 
@@ -149,6 +160,8 @@ impl TrayController {
                 Some(TrayAction::OpenPreferences)
             } else if event.id == id_autostart {
                 Some(TrayAction::ToggleAutostart)
+            } else if event.id == id_update {
+                Some(TrayAction::CheckForUpdates)
             } else if event.id == id_quit {
                 Some(TrayAction::Quit)
             } else {
@@ -194,6 +207,7 @@ impl TrayController {
             capture_item,
             system_proxy_item,
             autostart_item,
+            update_item,
         };
         controller.apply_system_proxy_state(initial.system_proxy_state);
         Ok((controller, rx))
@@ -205,6 +219,9 @@ impl TrayController {
         self.capture_item.set_enabled(!snapshot.capture_locked);
         self.apply_system_proxy_state(snapshot.system_proxy_state);
         self.autostart_item.set_checked(snapshot.autostart_enabled);
+        if !snapshot.update_label.is_empty() {
+            self.update_item.set_text(&snapshot.update_label);
+        }
         let _ = self.tray.set_tooltip(Some(&snapshot.status_line));
     }
 

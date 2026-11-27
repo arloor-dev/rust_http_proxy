@@ -42,7 +42,9 @@ use crate::ui::replay_modal::{ReplayModalEvent, ReplayModalView};
 use crate::ui::scaled::{rpx, scaled};
 use crate::ui::stub_rules::{StubRulesEvent, StubRulesView};
 use crate::ui::{badge_pill, capture_state_badge, method_badge, status_badge, status_colors};
+use crate::updater::{self, UpdateStatus};
 use crate::url_groups::filter_url_groups;
+use crate::version;
 
 const METHODS: &[&str] = &["", "GET", "POST", "PUT", "PATCH", "DELETE"];
 const BODY_LIMITS: &[(usize, &str)] = &[
@@ -141,6 +143,7 @@ pub struct MitmDesktopApp {
     expanded_host: String,
     show_tls_errors: bool,
     ca_warning_dismissed: bool,
+    update_banner_dismissed: bool,
     ca_trusted: Option<bool>,
     checking_ca_trust: bool,
     ca_trust_req_seq: u64,
@@ -335,6 +338,7 @@ impl MitmDesktopApp {
             expanded_host: String::new(),
             show_tls_errors: false,
             ca_warning_dismissed: false,
+            update_banner_dismissed: false,
             ca_trusted: None,
             checking_ca_trust: false,
             ca_trust_req_seq: 0,
@@ -412,6 +416,13 @@ impl MitmDesktopApp {
         if let Some(ActiveModal::Preferences { view, .. }) = &self.modal {
             view.update(cx, |_, cx| cx.notify());
         }
+    }
+
+    pub fn refresh_update_status_from_shell(&mut self, cx: &mut Context<Self>) {
+        if let Some(ActiveModal::Preferences { view, .. }) = &self.modal {
+            view.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
     }
 
     pub fn refresh_from_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1578,6 +1589,16 @@ impl Render for MitmDesktopApp {
         let is_local = self.client.as_ref().is_some_and(MitmClient::is_local);
         let (warn_bg, warn_fg) = status_colors(Some(400), is_dark);
         let font_scales = self.config.font_scales;
+        let update_status = shell::current_update_status(cx);
+        let show_update_banner = match &update_status {
+            UpdateStatus::Available(rel) => {
+                !self.update_banner_dismissed && self.config.skipped_update_version != rel.version
+            }
+            UpdateStatus::Downloading { .. } | UpdateStatus::Installing { .. } | UpdateStatus::ManualReady { .. } => {
+                !self.update_banner_dismissed
+            }
+            _ => false,
+        };
 
         div()
             .id("mitm-desktop-root")
@@ -1633,6 +1654,9 @@ impl Render for MitmDesktopApp {
                     .flex()
                     .flex_col()
                     .child(self.render_control_strip(tls_error_total, cx))
+                    .when(show_update_banner, |el| {
+                        el.child(self.render_update_banner(&update_status, primary, cx))
+                    })
                     .when_some(self.error.clone(), |el, err| {
                         el.child(
                             div()
@@ -2131,6 +2155,34 @@ impl MitmDesktopApp {
                                 this.toggle_theme(window, cx);
                             })),
                     )
+                    .child({
+                        let update_status = shell::current_update_status(cx);
+                        let (ver_label, has_update) = match &update_status {
+                            UpdateStatus::Available(rel) => (format!("↑ v{}", rel.version), true),
+                            UpdateStatus::Downloading { downloaded, total, .. } => match total {
+                                Some(t) if *t > 0 => {
+                                    let pct = ((*downloaded as f64 / *t as f64) * 100.0).clamp(0.0, 100.0);
+                                    (format!("更新 {pct:.0}%"), true)
+                                }
+                                _ => ("下载更新中…".to_owned(), true),
+                            },
+                            UpdateStatus::Installing { .. } => ("安装更新中…".to_owned(), true),
+                            _ => (version::display_tag(), false),
+                        };
+                        let tooltip = if has_update {
+                            format!("发现更新 · 当前 {}（点击查看更新）", version::long_version())
+                        } else {
+                            format!("当前版本：{}（点击检查更新）", version::long_version())
+                        };
+                        let btn = Button::new("btn-version")
+                            .xsmall()
+                            .label(ver_label)
+                            .tooltip(tooltip)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_preferences_modal(window, cx);
+                            }));
+                        if has_update { btn.primary() } else { btn.ghost() }
+                    })
                     .child(
                         Button::new("btn-preferences")
                             .xsmall()
@@ -2142,6 +2194,155 @@ impl MitmDesktopApp {
                             })),
                     ),
             )
+    }
+
+    fn render_update_banner(&self, status: &UpdateStatus, primary: gpui::Hsla, cx: &mut Context<Self>) -> gpui::Div {
+        let mut bar = div()
+            .px(px(12.))
+            .py(px(6.))
+            .bg(primary.opacity(0.12))
+            .border_b_1()
+            .border_color(primary.opacity(0.30))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
+            .text_xs()
+            .text_color(primary);
+
+        match status {
+            UpdateStatus::Available(rel) => {
+                let rel_install = rel.clone();
+                let rel_url = rel.html_url.clone();
+                let skip_ver = rel.version.clone();
+                let has_asset = rel.asset.is_some();
+                bar = bar
+                    .child(div().flex_1().min_w_0().child(format!(
+                        "发现新版本 v{}（当前 {}）",
+                        rel.version,
+                        version::display_tag()
+                    )))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(6.))
+                            .when(has_asset, |d| {
+                                d.child(
+                                    Button::new("upd-banner-install")
+                                        .xsmall()
+                                        .primary()
+                                        .label("立即更新")
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            shell::trigger_update_install(rel_install.clone(), cx);
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("upd-banner-notes")
+                                    .xsmall()
+                                    .outline()
+                                    .label("查看说明")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Err(err) = updater::open_url_in_browser(&rel_url) {
+                                            this.error = Some(err.to_string());
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("upd-banner-skip")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("忽略此版本")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.config.skipped_update_version = skip_ver.clone();
+                                        let _ = profiles::save_config(&this.config);
+                                        this.update_banner_dismissed = true;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(Button::new("upd-banner-dismiss").xsmall().ghost().label("×").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.update_banner_dismissed = true;
+                                    cx.notify();
+                                }),
+                            )),
+                    );
+            }
+            UpdateStatus::Downloading {
+                release,
+                downloaded,
+                total,
+            } => {
+                let text = match total {
+                    Some(t) if *t > 0 => format!(
+                        "正在下载 MITM Desktop v{}：{} / {} ({:.0}%)…",
+                        release.version,
+                        format_bytes(*downloaded),
+                        format_bytes(*t),
+                        (*downloaded as f64 / *t as f64 * 100.0).clamp(0.0, 100.0)
+                    ),
+                    _ => format!("正在下载 MITM Desktop v{}：{}…", release.version, format_bytes(*downloaded)),
+                };
+                bar = bar.child(div().flex_1().min_w_0().child(text));
+            }
+            UpdateStatus::Installing { version: ver } => {
+                bar = bar.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(format!("正在安装 v{ver} 并准备重启应用…")),
+                );
+            }
+            UpdateStatus::ManualReady {
+                version: ver,
+                downloaded_path,
+                message,
+            } => {
+                let dir = downloaded_path.parent().unwrap_or(downloaded_path).to_path_buf();
+                bar = bar
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(format!("v{ver} 安装包已就绪：{message}")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                Button::new("upd-banner-open-dir")
+                                    .xsmall()
+                                    .outline()
+                                    .label("打开目录")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Err(err) = updater::open_path_in_os(&dir) {
+                                            this.error = Some(err.to_string());
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("upd-banner-manual-dismiss")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("×")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.update_banner_dismissed = true;
+                                        cx.notify();
+                                    })),
+                            ),
+                    );
+            }
+            _ => {}
+        }
+
+        bar
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {

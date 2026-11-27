@@ -18,6 +18,8 @@ use crate::profiles::{self, AppConfig};
 use crate::system_proxy::{self, SystemProxyState};
 use crate::tray::{TrayAction, TrayController, TraySnapshot};
 use crate::ui::app::MitmDesktopApp;
+use crate::updater::{self, CheckOutcome, InstallOutcome, ReleaseInfo, UpdateStatus};
+use crate::version;
 
 actions!(
     mitm_desktop,
@@ -28,6 +30,7 @@ actions!(
         ToggleFullscreen,
         OpenConnections,
         OpenPreferences,
+        CheckForUpdates,
         ShowMainWindow,
         RefreshView,
         FocusSearch,
@@ -92,6 +95,8 @@ pub struct AppShellGlobal {
     pub main_window: Option<WindowHandle<Root>>,
     pub app_entity: Option<WeakEntity<MitmDesktopApp>>,
     pub mirror: TrayAppMirror,
+    pub update_status: UpdateStatus,
+    pub update_in_flight: bool,
     pub quitting: bool,
 }
 
@@ -151,6 +156,9 @@ pub fn install_native_menus(cx: &mut App) {
     cx.on_action(|_: &OpenPreferences, cx| {
         cx.defer(show_and_open_preferences);
     });
+    cx.on_action(|_: &CheckForUpdates, cx| {
+        cx.defer(|cx| handle_tray_action(TrayAction::CheckForUpdates, cx));
+    });
     cx.on_action(|_: &ShowMainWindow, cx| {
         cx.defer(show_main_window);
     });
@@ -193,6 +201,7 @@ fn app_menus() -> Vec<Menu> {
             MenuItem::action("打开主窗口", ShowMainWindow),
             MenuItem::action("连接…", OpenConnections),
             MenuItem::action("设置…", OpenPreferences),
+            MenuItem::action("检查更新…", CheckForUpdates),
             #[cfg(target_os = "macos")]
             MenuItem::separator(),
             #[cfg(target_os = "macos")]
@@ -265,12 +274,21 @@ pub fn build_tray_snapshot(cx: &App) -> TraySnapshot {
         "○ 内置代理未启动".to_owned()
     };
 
+    let update_label = match cx.try_global::<AppShellGlobal>().map(|g| &g.update_status) {
+        Some(UpdateStatus::Available(rel)) => format!("发现新版本 v{}…", rel.version),
+        Some(UpdateStatus::Downloading { release, .. }) => format!("正在下载 v{}…", release.version),
+        Some(UpdateStatus::Installing { version: ver }) => format!("正在安装 v{ver}…"),
+        Some(UpdateStatus::Checking) => "正在检查更新…".to_owned(),
+        _ => format!("检查更新… ({})", version::display_tag()),
+    };
+
     TraySnapshot {
         status_line,
         capture_enabled,
         capture_locked,
         system_proxy_state: sys_state,
         autostart_enabled: autostart,
+        update_label,
     }
 }
 
@@ -608,6 +626,193 @@ pub fn notify_system_proxy_drift(cx: &mut App) {
     sync_tray(cx);
 }
 
+pub fn current_update_status(cx: &App) -> UpdateStatus {
+    cx.try_global::<AppShellGlobal>()
+        .map(|g| g.update_status.clone())
+        .unwrap_or(UpdateStatus::Idle)
+}
+
+pub fn set_update_status(status: UpdateStatus, cx: &mut App) {
+    if cx.has_global::<AppShellGlobal>() {
+        cx.global_mut::<AppShellGlobal>().update_status = status;
+    }
+    notify_open_app(cx, |this, _, cx| {
+        this.refresh_update_status_from_shell(cx);
+    });
+    sync_tray(cx);
+}
+
+pub fn trigger_update_check(manual: bool, cx: &mut App) {
+    if cx.try_global::<AppShellGlobal>().is_some_and(|g| g.update_in_flight) {
+        return;
+    }
+    if cx.has_global::<AppShellGlobal>() {
+        cx.global_mut::<AppShellGlobal>().update_in_flight = true;
+    }
+    set_update_status(UpdateStatus::Checking, cx);
+    let cfg = profiles::load_config();
+
+    cx.spawn(async move |cx| {
+        let result = crate::runtime::spawn(async move { updater::check_for_updates(&cfg).await }).await;
+        cx.update(|cx| {
+            if cx.has_global::<AppShellGlobal>() {
+                cx.global_mut::<AppShellGlobal>().update_in_flight = false;
+            }
+            match result {
+                Ok(Ok(CheckOutcome::UpdateAvailable(info))) => {
+                    set_update_status(UpdateStatus::Available(*info), cx);
+                }
+                Ok(Ok(CheckOutcome::UpToDate { .. })) => {
+                    let checked_at = chrono::Local::now().format("%H:%M:%S").to_string();
+                    set_update_status(UpdateStatus::UpToDate { checked_at }, cx);
+                }
+                Ok(Err(err)) => {
+                    if manual {
+                        set_update_status(
+                            UpdateStatus::Error {
+                                message: err.to_string(),
+                            },
+                            cx,
+                        );
+                    } else {
+                        log::warn!("background update check failed: {err}");
+                        set_update_status(UpdateStatus::Idle, cx);
+                    }
+                }
+                Err(join_err) => {
+                    if manual {
+                        set_update_status(
+                            UpdateStatus::Error {
+                                message: format!("更新检查任务异常中断: {join_err}"),
+                            },
+                            cx,
+                        );
+                    } else {
+                        set_update_status(UpdateStatus::Idle, cx);
+                    }
+                }
+            }
+        });
+    })
+    .detach();
+}
+
+pub fn trigger_update_install(release: ReleaseInfo, cx: &mut App) {
+    if cx.try_global::<AppShellGlobal>().is_some_and(|g| g.update_in_flight) {
+        return;
+    }
+    if cx.has_global::<AppShellGlobal>() {
+        cx.global_mut::<AppShellGlobal>().update_in_flight = true;
+    }
+    let initial_total = release.asset.as_ref().map(|a| a.size).filter(|&s| s > 0);
+    set_update_status(
+        UpdateStatus::Downloading {
+            release: release.clone(),
+            downloaded: 0,
+            total: initial_total,
+        },
+        cx,
+    );
+
+    let cfg = profiles::load_config();
+    let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, Option<u64>)>();
+
+    let progress_release = release.clone();
+    cx.spawn(async move |cx| {
+        loop {
+            let next = crate::runtime::spawn(async move {
+                let item = prog_rx.recv().await;
+                (item, prog_rx)
+            })
+            .await;
+            let Ok((Some((downloaded, total)), returned_rx)) = next else {
+                break;
+            };
+            prog_rx = returned_rx;
+            let rel = progress_release.clone();
+            cx.update(|cx| {
+                set_update_status(
+                    UpdateStatus::Downloading {
+                        release: rel,
+                        downloaded,
+                        total,
+                    },
+                    cx,
+                );
+            });
+        }
+    })
+    .detach();
+
+    cx.spawn(async move |cx| {
+        let result = crate::runtime::spawn(async move {
+            let mut last_emit = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap_or_else(std::time::Instant::now);
+            let outcome = updater::download_and_install(&release, &cfg, |downloaded, total| {
+                if downloaded == 0
+                    || total.is_some_and(|t| downloaded >= t)
+                    || last_emit.elapsed() >= std::time::Duration::from_millis(120)
+                {
+                    last_emit = std::time::Instant::now();
+                    let _ = prog_tx.send((downloaded, total));
+                }
+            })
+            .await;
+            drop(prog_tx);
+            outcome
+        })
+        .await;
+
+        cx.update(|cx| match result {
+            Ok(Ok(InstallOutcome::Restarting { version: ver })) => {
+                set_update_status(UpdateStatus::Installing { version: ver }, cx);
+                request_quit(cx);
+            }
+            Ok(Ok(InstallOutcome::ManualRequired {
+                version: ver,
+                downloaded_path,
+                message,
+            })) => {
+                if cx.has_global::<AppShellGlobal>() {
+                    cx.global_mut::<AppShellGlobal>().update_in_flight = false;
+                }
+                set_update_status(
+                    UpdateStatus::ManualReady {
+                        version: ver,
+                        downloaded_path,
+                        message,
+                    },
+                    cx,
+                );
+            }
+            Ok(Err(err)) => {
+                if cx.has_global::<AppShellGlobal>() {
+                    cx.global_mut::<AppShellGlobal>().update_in_flight = false;
+                }
+                set_update_status(
+                    UpdateStatus::Error {
+                        message: err.to_string(),
+                    },
+                    cx,
+                );
+            }
+            Err(join_err) => {
+                if cx.has_global::<AppShellGlobal>() {
+                    cx.global_mut::<AppShellGlobal>().update_in_flight = false;
+                }
+                set_update_status(
+                    UpdateStatus::Error {
+                        message: format!("更新安装任务异常中断: {join_err}"),
+                    },
+                    cx,
+                );
+            }
+        });
+    })
+    .detach();
+}
+
 pub fn request_quit(cx: &mut App) {
     if cx.has_global::<AppShellGlobal>() {
         cx.global_mut::<AppShellGlobal>().quitting = true;
@@ -630,6 +835,19 @@ pub fn handle_tray_action(action: TrayAction, cx: &mut App) {
         }
         TrayAction::OpenPreferences => {
             show_and_open_preferences(cx);
+        }
+        TrayAction::CheckForUpdates => {
+            show_and_open_preferences(cx);
+            let status = current_update_status(cx);
+            if !matches!(
+                status,
+                UpdateStatus::Available(_)
+                    | UpdateStatus::Downloading { .. }
+                    | UpdateStatus::Installing { .. }
+                    | UpdateStatus::ManualReady { .. }
+            ) {
+                trigger_update_check(true, cx);
+            }
         }
         TrayAction::ToggleCapture => {
             // If window is alive, toggle through UI entity; otherwise directly patch embedded handle.

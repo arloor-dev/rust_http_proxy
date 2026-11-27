@@ -156,6 +156,10 @@ pub struct AppConfig {
     pub use_system_keychain: bool,
     #[serde(default)]
     pub font_scales: FontScales,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub skipped_update_version: String,
 }
 
 impl Default for AppConfig {
@@ -169,6 +173,8 @@ impl Default for AppConfig {
             system_proxy_enabled: false,
             use_system_keychain: false,
             font_scales: FontScales::default(),
+            auto_check_updates: true,
+            skipped_update_version: String::new(),
         }
     }
 }
