@@ -4189,6 +4189,7 @@ dependencies = [
 [[package]]
 name = "io_x"
 version = "0.1.0"
+source = "git+https://github.com/arloor/rust_http_proxy?branch=master#80e569b83ecac98769e8bd58b8665b6dc640d7a2"
 dependencies = [
  "futures-util",
  "pin-project-lite",
@@ -4646,6 +4647,7 @@ dependencies = [
 [[package]]
 name = "log_x"
 version = "0.1.0"
+source = "git+https://github.com/arloor/rust_http_proxy?branch=master#80e569b83ecac98769e8bd58b8665b6dc640d7a2"
 dependencies = [
  "flexi_logger",
  "log",
@@ -6157,6 +6159,7 @@ dependencies = [
 [[package]]
 name = "prom_label"
 version = "0.1.0"
+source = "git+https://github.com/arloor/rust_http_proxy?branch=master#80e569b83ecac98769e8bd58b8665b6dc640d7a2"
 dependencies = [
  "prometheus-client",
 ]
@@ -6834,6 +6837,7 @@ dependencies = [
 [[package]]
 name = "rust_http_proxy"
 version = "0.1.5"
+source = "git+https://github.com/arloor/rust_http_proxy?branch=master#80e569b83ecac98769e8bd58b8665b6dc640d7a2"
 dependencies = [
  "anyhow",
  "askama",
