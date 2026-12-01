@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::model::{
-    HeaderEdit, HeaderOp, HostGroup, MitmEvent, PathGroup, RecentProxyRequest, RecordDetail, RecordFilter, RecordPage,
-    RecordSummary, Settings, SettingsPatch, StubMatchResult, StubMatchType, StubMode, StubRule, StubRules, StubTrace,
-    Target, TlsErrorGroup,
+    BodyEdit, HeaderEdit, HeaderOp, HostGroup, MitmEvent, PathGroup, RecentProxyRequest, RecordDetail, RecordFilter,
+    RecordPage, RecordSummary, Settings, SettingsPatch, StubMatchResult, StubMatchType, StubMode, StubRule, StubRules,
+    StubTrace, Target, TlsErrorGroup,
 };
 use crate::profiles::ActiveConnection;
 
@@ -383,6 +383,8 @@ impl MitmClient {
                     upstream: Option<&'a str>,
                     request_headers: &'a [HeaderEdit],
                     response_headers: &'a [HeaderEdit],
+                    #[serde(skip_serializing_if = "<[BodyEdit]>::is_empty")]
+                    response_body_edits: &'a [BodyEdit],
                 }
                 let wire = WireStubRule {
                     id: &rule.id,
@@ -398,6 +400,7 @@ impl MitmClient {
                     upstream: rule.upstream.as_deref(),
                     request_headers: &rule.request_headers,
                     response_headers: &rule.response_headers,
+                    response_body_edits: &rule.response_body_edits,
                 };
                 let body = serde_json::to_value(&wire)?;
                 if rule.id.is_empty() {
@@ -819,6 +822,7 @@ fn from_emb_stub_trace(t: emb::StubTrace) -> StubTrace {
         upstream: t.upstream,
         request_headers: t.request_headers.into_iter().map(from_emb_header_edit).collect(),
         response_headers: t.response_headers.into_iter().map(from_emb_header_edit).collect(),
+        response_body_edits: t.response_body_edits,
     }
 }
 
@@ -859,6 +863,7 @@ fn from_emb_stub_rule(r: emb::UiStubRule) -> StubRule {
         upstream: r.upstream,
         request_headers: r.request_headers.into_iter().map(from_emb_header_edit).collect(),
         response_headers: r.response_headers.into_iter().map(from_emb_header_edit).collect(),
+        response_body_edits: r.response_body_edits,
     }
 }
 
@@ -878,6 +883,7 @@ fn to_emb_stub_rule(r: &StubRule) -> emb::UiStubRule {
         upstream: r.upstream.clone(),
         request_headers: r.request_headers.iter().map(to_emb_header_edit).collect(),
         response_headers: r.response_headers.iter().map(to_emb_header_edit).collect(),
+        response_body_edits: r.response_body_edits.clone(),
     }
 }
 
@@ -916,6 +922,31 @@ fn truncate_preview(text: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
     use clap::Parser as _;
+
+    #[test]
+    fn body_edit_rules_roundtrip_through_embedded_and_remote_models() {
+        let rule: StubRule = serde_json::from_value(serde_json::json!({
+            "mode":"headers", "match_type":"exact", "authority":"example.com:443", "path":"/",
+            "response_body_edits":[
+                {"op":"insert_after","find":"<head>","value":"<script>patch()</script>"},
+                {"enabled":false,"op":"replace","find":"old","value":"new","all":true}
+            ]
+        }))
+        .unwrap();
+        let embedded = to_emb_stub_rule(&rule);
+        let wire = serde_json::to_value(&embedded).unwrap();
+        assert_eq!(serde_json::from_value::<StubRule>(wire).unwrap(), rule);
+        assert_eq!(from_emb_stub_rule(embedded), rule);
+        let trace: emb::StubTrace = serde_json::from_value(serde_json::json!({
+            "source":"ui", "mode":"headers", "rule_id":"test", "request_headers":[], "response_headers":[],
+            "response_body_edits":rule.response_body_edits
+        }))
+        .unwrap();
+        assert_eq!(from_emb_stub_trace(trace).response_body_edits, rule.response_body_edits);
+        let old: StubRule = serde_json::from_value(serde_json::json!({"mode":"headers"})).unwrap();
+        assert!(old.response_body_edits.is_empty());
+        assert!(serde_json::to_value(old).unwrap().get("response_body_edits").is_none());
+    }
 
     #[test]
     fn parses_sse_event_payload() {

@@ -57,6 +57,16 @@ powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -Uninstall
 cp .cargo/config.toml.example .cargo/config.toml
 ```
 
+## 响应正文修改
+
+Stub 规则编辑器中的「响应正文修改」支持替换、锚点前后插入、首尾追加，可启停并上下排序。选择「原始服务」即可保留真实上游、状态码与 Cookie；查找是区分大小写的字面文本，默认只修改第一处，可打开「所有匹配」。修改后保存并完整刷新目标页面。
+
+支持 UTF-8 HTML / JS / JSON 等文本及 gzip / deflate / br / zstd 压缩响应。代理最多缓冲 4 MiB、10 秒；SSE、非文本、分段响应或超限时原样转发，抓取详情的正文提示展示执行结果。注入脚本仍须符合目标页面 CSP。
+
+本地内置服务和远程服务使用同一 `response_body_edits` 协议；远程服务需同步升级。旧服务不支持正文操作，但不含正文操作的规则继续省略新字段。开发时按上节启用本地路径覆盖；正式集成需在代理库提交后更新 Git 依赖锁定的提交。
+
+BABI SAML 同页提交示例及完整协议见 `rust_http_proxy` 的 `examples/mitm-babi-saml.json` 和 `docs/mitm.md`。
+
 ## 常用快捷键
 
 - `Cmd/Ctrl+W`：隐藏主窗口到菜单栏/托盘（macOS 上 `Cmd+Q` 同为隐藏，彻底退出请通过托盘菜单）

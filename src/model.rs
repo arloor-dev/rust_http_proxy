@@ -209,6 +209,8 @@ fn default_true() -> bool {
     true
 }
 
+pub use rust_http_proxy::mitm_embedded::{BodyEdit, BodyOperation};
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum StubMode {
@@ -231,7 +233,7 @@ impl StubMode {
         match self {
             Self::Response => "不访问上游，直接返回下方的状态码和 Body。",
             Self::Upstream => "转发到指定地址，原路径和 query 追加在其后，保留原 Host。",
-            Self::Headers | Self::ModHeader => "照常请求原服务，只应用下方的 Header 修改。",
+            Self::Headers | Self::ModHeader => "照常请求原服务，按顺序应用 Header 和响应正文修改。",
         }
     }
 }
@@ -269,6 +271,8 @@ pub struct StubRule {
     pub request_headers: Vec<HeaderEdit>,
     #[serde(default)]
     pub response_headers: Vec<HeaderEdit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub response_body_edits: Vec<BodyEdit>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -332,6 +336,8 @@ pub struct StubTrace {
     pub request_headers: Vec<HeaderEdit>,
     #[serde(default)]
     pub response_headers: Vec<HeaderEdit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub response_body_edits: Vec<BodyEdit>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

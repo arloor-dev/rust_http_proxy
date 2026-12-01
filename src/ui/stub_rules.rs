@@ -17,8 +17,8 @@ use gpui_component::switch::Switch;
 use crate::client::MitmClient;
 use crate::format::format_bytes;
 use crate::model::{
-    FileStubRule, HeaderEdit, HeaderOp, RecordDetail, StubMatchResult, StubMatchType, StubMode, StubRule, StubRules,
-    StubVerdictKind,
+    BodyEdit, BodyOperation, FileStubRule, HeaderEdit, HeaderOp, RecordDetail, StubMatchResult, StubMatchType,
+    StubMode, StubRule, StubRules, StubVerdictKind,
 };
 use crate::rules_util::{describe_verdict, exact_rule_url, parse_exact_url, regex_from_exact_url, summarize_match};
 use crate::ui::badge_pill;
@@ -60,6 +60,33 @@ struct HeaderRowInputs {
     name: Entity<InputState>,
     value: Entity<InputState>,
     note: Entity<InputState>,
+    _subs: Vec<Subscription>,
+}
+
+struct BodyRowInputs {
+    enabled: bool,
+    op: BodyOperation,
+    all: bool,
+    find: Entity<EditorState>,
+    value: Entity<EditorState>,
+    _subs: Vec<Subscription>,
+}
+
+/// Raw editable values, rather than a sticky "an edit happened" flag. Keep invalid
+/// intermediate input too, so it still participates in unsaved-change protection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DraftSnapshot {
+    enabled: bool,
+    match_type: StubMatchType,
+    mode: StubMode,
+    note: String,
+    matcher: String,
+    status: String,
+    upstream: String,
+    body: String,
+    request_headers: Vec<HeaderEdit>,
+    response_headers: Vec<HeaderEdit>,
+    body_edits: Vec<BodyEdit>,
 }
 
 #[derive(Clone)]
@@ -97,7 +124,7 @@ pub struct StubRulesView {
     draft_enabled: bool,
     draft_match_type: StubMatchType,
     draft_mode: StubMode,
-    dirty: bool,
+    saved_draft: Option<DraftSnapshot>,
 
     // Draft form inputs
     note_input: Entity<InputState>,
@@ -108,6 +135,7 @@ pub struct StubRulesView {
     body_editor: Entity<EditorState>,
     req_headers: Vec<HeaderRowInputs>,
     res_headers: Vec<HeaderRowInputs>,
+    body_edits: Vec<BodyRowInputs>,
 
     // Initial prefill record if opened from Detail "创建 Stub"
     initial_record: Option<RecordDetail>,
@@ -146,7 +174,6 @@ impl StubRulesView {
         for input in [&note_input, &url_input, &regex_input, &status_input, &upstream_input] {
             subs.push(cx.subscribe(input, |this, _, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) && this.editing_draft {
-                    this.dirty = true;
                     this.confirm_delete = false;
                     cx.notify();
                 }
@@ -154,7 +181,6 @@ impl StubRulesView {
         }
         subs.push(cx.subscribe(&body_editor, |this, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) && this.editing_draft {
-                this.dirty = true;
                 this.confirm_delete = false;
                 cx.notify();
             }
@@ -182,7 +208,7 @@ impl StubRulesView {
             draft_enabled: true,
             draft_match_type: StubMatchType::Regex,
             draft_mode: StubMode::Headers,
-            dirty: false,
+            saved_draft: None,
             note_input,
             url_input,
             regex_input,
@@ -191,6 +217,7 @@ impl StubRulesView {
             body_editor,
             req_headers: Vec::new(),
             res_headers: Vec::new(),
+            body_edits: Vec::new(),
             initial_record: record.clone(),
             _subs: subs,
         };
@@ -297,7 +324,19 @@ impl StubRulesView {
                 .placeholder("注释（可选）")
                 .default_value(edit.note.clone())
         });
+        let subs = [&name, &value, &note]
+            .into_iter()
+            .map(|input| {
+                cx.subscribe(input, |this, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) && this.editing_draft {
+                        this.confirm_delete = false;
+                        cx.notify();
+                    }
+                })
+            })
+            .collect();
         HeaderRowInputs {
+            _subs: subs,
             enabled: edit.enabled,
             op: edit.op,
             name,
@@ -343,7 +382,12 @@ impl StubRulesView {
             .iter()
             .map(|e| self.make_header_row(e, window, cx))
             .collect();
-        self.dirty = dirty;
+        self.body_edits = rule
+            .response_body_edits
+            .iter()
+            .map(|edit| self.make_body_row(edit, window, cx))
+            .collect();
+        self.saved_draft = if dirty { None } else { Some(self.draft_snapshot(cx)) };
         self.confirm_delete = false;
         self.error = None;
         cx.notify();
@@ -356,7 +400,7 @@ impl StubRulesView {
             PendingSwitch::Clear => {
                 self.editing_draft = false;
                 self.selected_file = None;
-                self.dirty = false;
+                self.saved_draft = None;
                 self.error = None;
                 cx.notify();
             }
@@ -370,7 +414,7 @@ impl StubRulesView {
             PendingSwitch::SelectFile(file) => {
                 self.editing_draft = false;
                 self.selected_file = Some(file);
-                self.dirty = false;
+                self.saved_draft = None;
                 self.error = None;
                 cx.notify();
             }
@@ -381,12 +425,67 @@ impl StubRulesView {
         if self.busy {
             return;
         }
-        if self.dirty {
+        if self.is_dirty(cx) {
             self.pending_switch = Some(action);
             cx.notify();
             return;
         }
         self.apply_pending(action, window, cx);
+    }
+
+    fn draft_snapshot(&self, cx: &App) -> DraftSnapshot {
+        let headers = |rows: &[HeaderRowInputs]| {
+            rows.iter()
+                .map(|row| HeaderEdit {
+                    enabled: row.enabled,
+                    op: row.op,
+                    name: row.name.read(cx).value().to_string(),
+                    value: if row.op == HeaderOp::Remove {
+                        String::new()
+                    } else {
+                        row.value.read(cx).value().to_string()
+                    },
+                    note: row.note.read(cx).value().to_string(),
+                })
+                .collect()
+        };
+        DraftSnapshot {
+            enabled: self.draft_enabled,
+            match_type: self.draft_match_type,
+            mode: self.draft_mode,
+            note: self.note_input.read(cx).value().to_string(),
+            matcher: if self.draft_match_type == StubMatchType::Exact {
+                self.url_input.read(cx).value().to_string()
+            } else {
+                self.regex_input.read(cx).value().to_string()
+            },
+            status: if self.draft_mode == StubMode::Response {
+                self.status_input.read(cx).value().to_string()
+            } else {
+                String::new()
+            },
+            upstream: if self.draft_mode == StubMode::Upstream {
+                self.upstream_input.read(cx).value().to_string()
+            } else {
+                String::new()
+            },
+            body: if self.draft_mode == StubMode::Response {
+                self.body_editor.read(cx).value().to_string()
+            } else {
+                String::new()
+            },
+            request_headers: headers(&self.req_headers),
+            response_headers: headers(&self.res_headers),
+            body_edits: self.collect_body_edits(cx),
+        }
+    }
+
+    fn is_dirty(&self, cx: &App) -> bool {
+        self.editing_draft
+            && self
+                .saved_draft
+                .as_ref()
+                .is_none_or(|saved| *saved != self.draft_snapshot(cx))
     }
 
     fn collect_headers(rows: &[HeaderRowInputs], cx: &App) -> Vec<HeaderEdit> {
@@ -463,6 +562,7 @@ impl StubRulesView {
             upstream,
             request_headers: Self::collect_headers(&self.req_headers, cx),
             response_headers: Self::collect_headers(&self.res_headers, cx),
+            response_body_edits: self.collect_body_edits(cx),
         })
     }
 
@@ -535,7 +635,7 @@ impl StubRulesView {
                         this.rules.ui.retain(|r| r.id != this.draft_id);
                         this.editing_draft = false;
                         this.draft_id.clear();
-                        this.dirty = false;
+                        this.saved_draft = None;
                         this.confirm_delete = false;
                         this.notice = Some("规则已删除".to_owned());
                         this.schedule_probe(cx);
@@ -644,6 +744,7 @@ impl StubRulesView {
                 upstream: Some(self.upstream_input.read(cx).value().to_string()),
                 request_headers: Self::collect_headers(&self.req_headers, cx),
                 response_headers: Self::collect_headers(&self.res_headers, cx),
+                response_body_edits: self.collect_body_edits(cx),
             },
         };
         copy.id.clear();
@@ -662,7 +763,7 @@ impl StubRulesView {
         match serde_json::from_str::<serde_json::Value>(&raw).and_then(|v| serde_json::to_string_pretty(&v)) {
             Ok(formatted) => {
                 self.body_editor.update(cx, |s, cx| s.set_value(formatted, window, cx));
-                self.dirty = true;
+
                 self.error = None;
                 self.notice = Some("JSON 已格式化".to_owned());
             }
@@ -686,7 +787,7 @@ impl StubRulesView {
             cx,
         );
         self.res_headers.push(row);
-        self.dirty = true;
+
         cx.notify();
     }
 
@@ -746,7 +847,7 @@ impl Render for StubRulesView {
                 if (ks.modifiers.platform || ks.modifiers.control)
                     && ks.key.eq_ignore_ascii_case("s")
                 {
-                    if this.editing_draft && (this.dirty || this.draft_id.is_empty()) {
+                    if this.editing_draft && (this.is_dirty(cx) || this.draft_id.is_empty()) {
                         this.save(window, cx);
                     }
                 } else if ks.key == "escape" {
@@ -798,7 +899,7 @@ impl Render for StubRulesView {
                                     .child("Stub 规则"),
                             )
                             .child(div().min_w_0().text_xs().text_color(muted).child(
-                                "按顺序拦截 HTTPS 请求：返回静态响应、转发到替代上游，或修改 Header",
+                                "按顺序拦截 HTTPS 请求：返回静态响应、转发到替代上游，或修改 Header / 正文",
                             )),
                     )
                     .child(
@@ -844,7 +945,7 @@ impl Render for StubRulesView {
                         .text_color(muted)
                         .child("1. 顺序：先配置文件规则，再按列表自上而下执行 UI 规则；配置文件规则命中后，UI 规则仍会继续执行。")
                         .child("2. 响应来源与短路：第一条命中的「静态响应 / 替代上游」决定响应，后面再命中的同类规则整条跳过并标记为被屏蔽。")
-                        .child("3. 叠加：「原始服务」规则从不短路，命中即按顺序累积执行 Header 修改。")
+                        .child("3. 叠加：「原始服务」规则从不短路，命中即按顺序累积执行 Header / 正文修改。")
                         .child("4. 测试 URL：在左上角输入 URL 可实时查看每条规则的生效状态；清空测试 URL 后可拖动排序。"),
                 )
             })
@@ -1151,6 +1252,7 @@ impl StubRulesView {
                             let dimmed = !rule.enabled || verdict.as_ref().map(|(_, a, _)| !*a).unwrap_or(false);
                             let req_cnt = rule.request_headers.iter().filter(|h| h.enabled).count();
                             let res_cnt = rule.response_headers.iter().filter(|h| h.enabled).count();
+                            let body_cnt = rule.response_body_edits.iter().filter(|edit| edit.enabled).count();
                             let shadowed = self.probe_result.is_none() && self.shadowed_by_file(rule);
                             let label_text = if rule.match_type == StubMatchType::Regex {
                                 rule.url_pattern.clone()
@@ -1231,6 +1333,14 @@ impl StubRulesView {
                                                             .text_xs()
                                                             .text_color(muted)
                                                             .child(format!("响应头 {res_cnt}")),
+                                                    )
+                                                })
+                                                .when(body_cnt > 0, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(muted)
+                                                            .child(format!("正文 {body_cnt}")),
                                                     )
                                                 })
                                                 .when(shadowed, |d| {
@@ -1478,6 +1588,7 @@ impl StubRulesView {
     fn render_draft_form(
         &self, draft_index: Option<usize>, probing: bool, reorderable: bool, cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let dirty = self.is_dirty(cx);
         let (border, muted, secondary, warning, danger) = {
             let t = cx.theme();
             (t.border, t.muted_foreground, t.secondary, t.warning, t.danger)
@@ -1645,7 +1756,7 @@ impl StubRulesView {
                                 .bg(warning.opacity(0.18))
                                 .text_xs()
                                 .text_color(warning)
-                                .child("配置文件中有相同地址的规则，它总是先决定响应，此规则（含 Header 修改）会被整条跳过。如只需修改 Header，请把响应来源改为「原始服务」。"),
+                                .child("配置文件中有相同地址的规则，它总是先决定响应，此规则（含 Header / 正文修改）会被整条跳过。如只需修改 Header / 正文，请把响应来源改为「原始服务」。"),
                         )
                     })
                     .child(
@@ -1684,7 +1795,7 @@ impl StubRulesView {
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         if this.draft_match_type != StubMatchType::Exact {
                                                             this.draft_match_type = StubMatchType::Exact;
-                                                            this.dirty = true;
+
                                                             cx.notify();
                                                         }
                                                     })),
@@ -1714,7 +1825,7 @@ impl StubRulesView {
                                                                     });
                                                                 }
                                                             }
-                                                            this.dirty = true;
+
                                                             cx.notify();
                                                         }
                                                     })),
@@ -1781,7 +1892,7 @@ impl StubRulesView {
                                                     .when(!active, |b| b.outline())
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.draft_mode = mode;
-                                                        this.dirty = true;
+
                                                         cx.notify();
                                                     }))
                                             })),
@@ -1812,7 +1923,7 @@ impl StubRulesView {
                                                             this.status_input.update(cx, |s, cx| {
                                                                 s.set_value(code.to_string(), window, cx)
                                                             });
-                                                            this.dirty = true;
+
                                                             cx.notify();
                                                         }))
                                                 })),
@@ -1872,6 +1983,7 @@ impl StubRulesView {
                                 el.child(Input::new(&self.upstream_input).small())
                             }),
                     )
+                    .child(self.render_body_editor(cx))
                     .child(self.render_header_editor("请求头", true, cx))
                     .child(self.render_header_editor("响应头", false, cx))
                     .child(
@@ -1893,14 +2005,14 @@ impl StubRulesView {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(if self.dirty || self.draft_id.is_empty() {
+                            .text_color(if dirty || self.draft_id.is_empty() {
                                 warning
                             } else {
                                 muted
                             })
                             .child(if self.draft_id.is_empty() {
                                 "● 未保存的新规则"
-                            } else if self.dirty {
+                            } else if dirty {
                                 "● 有未保存的修改"
                             } else {
                                 "已保存"
@@ -1910,7 +2022,7 @@ impl StubRulesView {
                         div()
                             .flex()
                             .gap(px(8.))
-                            .when(!self.draft_id.is_empty() && self.dirty, |d| {
+                            .when(!self.draft_id.is_empty() && dirty, |d| {
                                 d.child(
                                     Button::new("stub-revert")
                                         .small()
@@ -1936,7 +2048,7 @@ impl StubRulesView {
                                     .small()
                                     .loading(self.busy)
                                     .disabled(
-                                        self.busy || (!self.draft_id.is_empty() && !self.dirty),
+                                        self.busy || (!self.draft_id.is_empty() && !dirty),
                                     )
                                     .tooltip("Ctrl/⌘ + S")
                                     .label(if self.busy {
@@ -1952,6 +2064,101 @@ impl StubRulesView {
                             ),
                     ),
             )
+    }
+
+    fn make_body_row(&mut self, edit: &BodyEdit, window: &mut Window, cx: &mut Context<Self>) -> BodyRowInputs {
+        let find = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .soft_wrap(true)
+                .default_value(edit.find.clone())
+        });
+        let value = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .soft_wrap(true)
+                .line_number(true)
+                .default_value(edit.value.clone())
+        });
+        let subs = [&find, &value]
+            .into_iter()
+            .map(|editor| {
+                cx.subscribe(editor, |this, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) && this.editing_draft {
+                        cx.notify();
+                    }
+                })
+            })
+            .collect();
+        BodyRowInputs {
+            _subs: subs,
+            enabled: edit.enabled,
+            op: edit.op,
+            all: edit.all,
+            find,
+            value,
+        }
+    }
+
+    fn collect_body_edits(&self, cx: &App) -> Vec<BodyEdit> {
+        self.body_edits
+            .iter()
+            .map(|row| BodyEdit {
+                enabled: row.enabled,
+                op: row.op,
+                all: row.all,
+                find: row.find.read(cx).value().to_string(),
+                value: row.value.read(cx).value().to_string(),
+            })
+            .collect()
+    }
+
+    fn render_body_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        div().flex().flex_col().gap(px(8.)).p(px(10.)).rounded(px(6.)).border_1().border_color(border)
+            .child(div().flex().items_center().justify_between()
+                .child(div().text_sm().child("响应正文修改"))
+                .child(Button::new("body-edit-add").xsmall().outline().label("+ 添加操作")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let row = this.make_body_row(&BodyEdit { enabled: true, op: BodyOperation::InsertAfter, all: false, find: "<head>".into(), value: String::new() }, window, cx);
+                        this.body_edits.push(row);
+
+                        cx.notify();
+                    }))))
+            .child(div().text_xs().text_color(muted).child("按顺序处理 UTF-8 文本；查找为区分大小写的字面文本，默认只修改第一处。插入会保留锚点。"))
+            .children(self.body_edits.iter().enumerate().map(|(idx, row)| {
+                let anchored = matches!(row.op, BodyOperation::Replace | BodyOperation::InsertBefore | BodyOperation::InsertAfter);
+                div().flex().flex_col().gap(px(6.)).p(px(8.)).border_1().border_color(border).rounded(px(4.))
+                    .when(!row.enabled, |d| d.opacity(0.55))
+                    .child(div().flex().flex_wrap().items_center().gap(px(4.))
+                        .child(Switch::new(SharedString::from(format!("body-enabled-{idx}"))).xsmall().checked(row.enabled)
+                            .on_change(cx.listener(move |this, checked, _, cx| {
+                                this.body_edits[idx].enabled = *checked; cx.notify();
+                            })))
+                        .children([
+                            (BodyOperation::Replace, "替换"), (BodyOperation::InsertBefore, "之前插入"),
+                            (BodyOperation::InsertAfter, "之后插入"), (BodyOperation::Prepend, "首部追加"), (BodyOperation::Append, "尾部追加"),
+                        ].into_iter().map(|(op, label)| Button::new(SharedString::from(format!("body-op-{idx}-{op:?}")))
+                            .xsmall().label(label).when(row.op == op, |b| b.primary()).when(row.op != op, |b| b.outline())
+                            .on_click(cx.listener(move |this, _, _, cx| { this.body_edits[idx].op = op; cx.notify(); }))))
+                        .child(Button::new(SharedString::from(format!("body-up-{idx}"))).xsmall().outline().label("↑").disabled(idx == 0)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if idx > 0 { this.body_edits.swap(idx, idx - 1); cx.notify(); }
+                            })))
+                        .child(Button::new(SharedString::from(format!("body-down-{idx}"))).xsmall().outline().label("↓").disabled(idx + 1 == self.body_edits.len())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if idx + 1 < this.body_edits.len() { this.body_edits.swap(idx, idx + 1); cx.notify(); }
+                            })))
+                        .child(Button::new(SharedString::from(format!("body-delete-{idx}"))).xsmall().ghost().danger().label("×")
+                            .on_click(cx.listener(move |this, _, _, cx| { this.body_edits.remove(idx); cx.notify(); }))))
+                    .when(anchored, |d| d
+                        .child(div().flex().items_center().gap(px(8.)).child(div().text_xs().child("查找文本 / 锚点"))
+                            .child(Switch::new(SharedString::from(format!("body-all-{idx}"))).xsmall().label("所有匹配").checked(row.all)
+                                .on_change(cx.listener(move |this, checked, _, cx| { this.body_edits[idx].all = *checked; cx.notify(); }))))
+                        .child(Editor::new(&row.find).h(rpx(55.)).text_size(mono_text_size(cx))))
+                    .child(div().text_xs().child(if row.op == BodyOperation::Replace { "替换内容（留空即删除）" } else { "插入内容" }))
+                    .child(Editor::new(&row.value).h(rpx(130.)).text_size(mono_text_size(cx)))
+            }))
+            .child(div().text_xs().text_color(muted).child("支持 gzip / deflate / br / zstd；最多缓冲 4 MiB、10 秒。二进制、SSE、分段响应或超限时保留原文。脚本需符合页面 CSP；保存后请完整刷新页面。"))
     }
 
     fn render_header_editor(&self, title: &str, is_req: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2017,7 +2224,7 @@ impl StubRulesView {
                                 } else {
                                     this.res_headers.push(row);
                                 }
-                                this.dirty = true;
+
                                 cx.notify();
                             })),
                     ),
@@ -2041,7 +2248,7 @@ impl StubRulesView {
                                 };
                                 if let Some(item) = list.get_mut(idx) {
                                     item.enabled = *checked;
-                                    this.dirty = true;
+
                                     cx.notify();
                                 }
                             })),
@@ -2062,7 +2269,7 @@ impl StubRulesView {
                                     };
                                     if let Some(item) = list.get_mut(idx) {
                                         item.op = op;
-                                        this.dirty = true;
+
                                         cx.notify();
                                     }
                                 }))
@@ -2090,7 +2297,7 @@ impl StubRulesView {
                                 };
                                 if idx < list.len() {
                                     list.remove(idx);
-                                    this.dirty = true;
+
                                     cx.notify();
                                 }
                             })),
@@ -2114,6 +2321,7 @@ fn blank_rule() -> StubRule {
         upstream: None,
         request_headers: Vec::new(),
         response_headers: Vec::new(),
+        response_body_edits: Vec::new(),
     }
 }
 
@@ -2148,6 +2356,7 @@ fn draft_from_record(record: &RecordDetail) -> StubRule {
         status: Some(status),
         upstream: None,
         request_headers: Vec::new(),
+        response_body_edits: Vec::new(),
         response_headers: content_type
             .map(|ct| {
                 vec![HeaderEdit {

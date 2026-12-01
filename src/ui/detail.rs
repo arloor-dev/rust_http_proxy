@@ -580,6 +580,14 @@ impl Render for DetailView {
                                                 format!("{base} 标记的响应头由规则修改。")
                                             }
                                         };
+                                        let mode_desc = if !is_req && !stub.response_body_edits.is_empty() {
+                                            format!(
+                                                "{mode_desc} 配置了 {} 个正文操作；执行结果见正文提示。",
+                                                stub.response_body_edits.len()
+                                            )
+                                        } else {
+                                            mode_desc
+                                        };
                                         el.child(
                                             div()
                                                 .p(px(8.))

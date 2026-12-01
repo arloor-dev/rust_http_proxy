@@ -81,7 +81,7 @@ pub fn describe_verdict(verdict: &StubRuleVerdict, ui_ids: &[String]) -> Verdict
             active: true,
         },
         StubVerdictKind::Headers => VerdictDisplay {
-            text: "修改 Header".to_owned(),
+            text: "修改 Header / 正文".to_owned(),
             active: true,
         },
         StubVerdictKind::Shadowed => VerdictDisplay {
@@ -117,7 +117,7 @@ pub fn summarize_match(result: &StubMatchResult, ui_ids: &[String]) -> String {
         None => "响应来自原始服务".to_owned(),
     };
     if header_rules > 0 {
-        format!("{source}，{header_rules} 条规则修改 Header")
+        format!("{source}，{header_rules} 条规则修改 Header / 正文")
     } else {
         source
     }
