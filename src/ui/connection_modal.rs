@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use gpui::{
     App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, Hsla, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, div, prelude::FluentBuilder as _, px,
+    IntoElement, KeyDownEvent, Orientation, ParentElement as _, Render, Role, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::Disableable as _;
@@ -20,7 +20,7 @@ use crate::profiles::{
     validate_forward_bypass_url,
 };
 use crate::ui::scaled::{modal_max_size, rpx};
-use crate::ui::{form_row, status_colors};
+use crate::ui::{a11y_heading, a11y_text, form_row, status_colors};
 
 #[derive(Clone, Debug)]
 pub enum ConnectionModalEvent {
@@ -887,6 +887,8 @@ impl Render for ConnectionModalView {
 
         div()
             .id("connection-modal")
+            .role(Role::Dialog)
+            .aria_label("连接管理")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|_, ev: &KeyDownEvent, _, cx| {
                 if ev.keystroke.key == "escape" {
@@ -924,18 +926,17 @@ impl Render for ConnectionModalView {
                             .items_center()
                             .gap(px(10.))
                             .child(
-                                div()
+                                a11y_heading("conn-title", 1, "连接")
                                     .flex_none()
                                     .text_base()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child("连接"),
+                                    .font_weight(gpui::FontWeight::SEMIBOLD),
                             )
                             .child(
                                 div()
                                     .min_w_0()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child("选择主窗口要查看和管理的代理"),
+                                    .child(a11y_text("conn-subtitle", "选择主窗口要查看和管理的代理")),
                             ),
                     )
                     .child(
@@ -943,18 +944,21 @@ impl Render for ConnectionModalView {
                             .ghost()
                             .small()
                             .label("×")
+                            .accessibility_label("关闭连接管理")
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(ConnectionModalEvent::Close))),
                     ),
             )
             .when_some(self.error.clone(), |el, err| {
                 el.child(
                     div()
+                        .id("conn-error")
+                        .role(Role::Alert)
                         .px(px(16.))
                         .py(px(8.))
                         .bg(theme.danger.opacity(0.15))
                         .text_color(theme.danger)
                         .text_sm()
-                        .child(err),
+                        .child(a11y_text("conn-error-text", err)),
                 )
             })
             .when_some(self.notice.clone(), |el, (tone, msg)| {
@@ -962,7 +966,17 @@ impl Render for ConnectionModalView {
                     NoticeTone::Success => (theme.success.opacity(0.15), theme.success),
                     NoticeTone::Warning => status_colors(Some(400), theme.is_dark()),
                 };
-                el.child(div().px(px(16.)).py(px(8.)).bg(bg).text_color(fg).text_sm().child(msg))
+                el.child(
+                    div()
+                        .id("conn-notice")
+                        .role(Role::Status)
+                        .px(px(16.))
+                        .py(px(8.))
+                        .bg(bg)
+                        .text_color(fg)
+                        .text_sm()
+                        .child(a11y_text("conn-notice-text", msg)),
+                )
             })
             .child(
                 div()
@@ -987,7 +1001,24 @@ impl ConnectionModalView {
         let success = theme.success;
         let local_selected = self.selection == Selection::Local;
 
+        let local_label = format!(
+            "内置代理{} · {}",
+            if self.connected_embedded {
+                "（当前连接）"
+            } else {
+                ""
+            },
+            if lp_status.running {
+                format!("运行中 {}", lp_status.listen_addr)
+            } else {
+                "未启动".to_owned()
+            }
+        );
+
         div()
+            .id("conn-sidebar")
+            .role(Role::Navigation)
+            .aria_label("连接列表")
             .w(rpx(240.))
             .flex_shrink_0()
             .border_r_1()
@@ -995,30 +1026,35 @@ impl ConnectionModalView {
             .flex()
             .flex_col()
             .child(
-                div()
+                a11y_heading("conn-local-heading", 2, "本机")
                     .px(px(12.))
                     .pt(px(10.))
                     .pb(px(4.))
                     .text_xs()
-                    .text_color(muted)
-                    .child("本机"),
+                    .text_color(muted),
             )
             .child(
-                div().px(px(6.)).child(
-                    list_item("conn-item-local", local_selected, active_bg)
-                        .on_click(cx.listener(|this, _, _, cx| this.select_local(cx)))
-                        .child(item_title("内置代理", self.connected_embedded, success))
-                        .child(
-                            div()
-                                .text_xs()
-                                .truncate()
-                                .when(lp_status.running, |d| {
-                                    d.text_color(success)
-                                        .child(format!("● 运行中 · {}", lp_status.listen_addr))
-                                })
-                                .when(!lp_status.running, |d| d.text_color(muted).child("○ 未启动")),
-                        ),
-                ),
+                div()
+                    .id("conn-local-tablist")
+                    .role(Role::TabList)
+                    .aria_orientation(Orientation::Vertical)
+                    .aria_label("本机代理")
+                    .px(px(6.))
+                    .child(
+                        list_item("conn-item-local", local_selected, local_label, active_bg)
+                            .on_click(cx.listener(|this, _, _, cx| this.select_local(cx)))
+                            .child(item_title("内置代理", self.connected_embedded, success))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .truncate()
+                                    .when(lp_status.running, |d| {
+                                        d.text_color(success)
+                                            .child(format!("● 运行中 · {}", lp_status.listen_addr))
+                                    })
+                                    .when(!lp_status.running, |d| d.text_color(muted).child("○ 未启动")),
+                            ),
+                    ),
             )
             .child(
                 div()
@@ -1028,18 +1064,26 @@ impl ConnectionModalView {
                     .px(px(12.))
                     .pt(px(12.))
                     .pb(px(4.))
-                    .child(div().text_xs().text_color(muted).child("远程连接"))
+                    .child(
+                        a11y_heading("conn-remote-heading", 2, "远程连接")
+                            .text_xs()
+                            .text_color(muted),
+                    )
                     .child(
                         Button::new("add-profile")
                             .xsmall()
                             .ghost()
                             .label("+ 新建")
+                            .accessibility_label("新建远程连接")
                             .on_click(cx.listener(|this, _, window, cx| this.new_profile(window, cx))),
                     ),
             )
             .child(
                 div()
                     .id("profile-list-scroll")
+                    .role(Role::TabList)
+                    .aria_orientation(Orientation::Vertical)
+                    .aria_label("远程连接列表")
                     .flex_1()
                     .overflow_y_scrollbar()
                     .px(px(6.))
@@ -1054,14 +1098,20 @@ impl ConnectionModalView {
                                 .py(px(8.))
                                 .text_xs()
                                 .text_color(muted)
-                                .child("还没有远程连接"),
+                                .child(a11y_text("conn-profiles-empty", "还没有远程连接")),
                         )
                     })
                     .children(self.config.profiles.iter().map(|profile| {
                         let selected = self.selected_profile_id() == Some(profile.id.as_str());
                         let is_current = !self.connected_embedded && profile.id == self.config.active_profile_id;
                         let id = profile.id.clone();
-                        list_item(SharedString::from(format!("prof-{}", profile.id)), selected, active_bg)
+                        let label = format!(
+                            "{}{} · {}",
+                            profile.name,
+                            if is_current { "（当前连接）" } else { "" },
+                            profile.origin
+                        );
+                        list_item(SharedString::from(format!("prof-{}", profile.id)), selected, label, active_bg)
                             .on_click(cx.listener(move |this, _, window, cx| this.select_profile(&id, window, cx)))
                             .child(item_title(profile.name.clone(), is_current, success))
                             .child(
@@ -1080,6 +1130,7 @@ impl ConnectionModalView {
                         .ghost()
                         .w_full()
                         .label("⚙ 设置（系统代理、自启、字体…）")
+                        .accessibility_label("打开设置（系统代理、自启、字体）")
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(ConnectionModalEvent::OpenPreferences))),
                 ),
             )
@@ -1099,6 +1150,8 @@ impl ConnectionModalView {
             .unwrap_or(status.running);
 
         let status_card = div()
+            .id("conn-local-status")
+            .role(Role::Status)
             .p(px(12.))
             .rounded(px(6.))
             .bg(theme.secondary)
@@ -1112,22 +1165,18 @@ impl ConnectionModalView {
                     .flex_col()
                     .gap(px(2.))
                     .min_w_0()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .child(if status.running {
-                                format!("运行中 · 监听 {}", status.listen_addr)
-                            } else {
-                                "未启动".to_owned()
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child("在本应用进程内运行 rust_http_proxy，主窗口直接管理，无需账号密码"),
-                    ),
+                    .child(div().text_sm().font_weight(gpui::FontWeight::MEDIUM).child(a11y_text(
+                        "conn-local-status-title",
+                        if status.running {
+                            format!("运行中 · 监听 {}", status.listen_addr)
+                        } else {
+                            "未启动".to_owned()
+                        },
+                    )))
+                    .child(div().text_xs().text_color(muted).child(a11y_text(
+                        "conn-local-status-desc",
+                        "在本应用进程内运行 rust_http_proxy，主窗口直接管理，无需账号密码",
+                    ))),
             )
             .when(status.running && !self.connected_embedded, |d| {
                 d.child(
@@ -1149,29 +1198,45 @@ impl ConnectionModalView {
                 div()
                     .flex()
                     .gap(px(10.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(form_row("Web 管理面板用户名", Input::new(&self.lp_user).small())),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(form_row("Web 管理面板密码", Input::new(&self.lp_pass).small().mask_toggle())),
-                    ),
+                    .child(div().flex_1().child(form_row(
+                        "Web 管理面板用户名",
+                        Input::new(&self.lp_user)
+                            .small()
+                            .aria_label("Web 管理面板用户名")
+                            .accessibility_id("input-lp-user"),
+                    )))
+                    .child(div().flex_1().child(form_row(
+                        "Web 管理面板密码",
+                        Input::new(&self.lp_pass)
+                            .small()
+                            .mask_toggle()
+                            .aria_label("Web 管理面板密码")
+                            .accessibility_id("input-lp-pass"),
+                    ))),
             )
-            .child(hint("填写后可在浏览器打开 <代理地址>/mitm 管理；桌面端本身不需要这组账号", muted))
+            .child(hint(
+                "lp-adv-web-hint",
+                "填写后可在浏览器打开 <代理地址>/mitm 管理；桌面端本身不需要这组账号",
+                muted,
+            ))
             .child(form_row(
                 "上游代理（--forward-bypass-url）",
-                Input::new(&self.lp_forward_bypass_url).small().cleanable(true),
+                Input::new(&self.lp_forward_bypass_url)
+                    .small()
+                    .cleanable(true)
+                    .aria_label("上游代理 URL")
+                    .accessibility_id("input-lp-forward-bypass"),
             ))
             .child(hint(
+                "lp-adv-bypass-hint",
                 "将内置代理的出站流量经由上游 HTTP/HTTPS 代理链式转发；如需认证请写入 URL（特殊字符需 URL 编码），留空则直连",
                 muted,
             ));
 
         let content = div()
             .id("local-proxy-scroll")
+            .role(Role::TabPanel)
+            .aria_label("内置代理配置")
             .flex_1()
             .min_h_0()
             .overflow_y_scrollbar()
@@ -1181,29 +1246,45 @@ impl ConnectionModalView {
             .gap(px(16.))
             .child(status_card)
             .child(
-                section("监听地址").child(
+                section("conn-sec-listen", "监听地址").child(
                     div()
                         .flex()
                         .gap(px(10.))
-                        .child(div().flex_1().child(form_row("IP", Input::new(&self.lp_host).small())))
                         .child(
-                            div()
-                                .w(rpx(140.))
-                                .child(form_row("端口", Input::new(&self.lp_port).small())),
+                            div().flex_1().child(form_row(
+                                "IP",
+                                Input::new(&self.lp_host)
+                                    .small()
+                                    .aria_label("内置代理监听 IP")
+                                    .accessibility_id("input-lp-host"),
+                            )),
+                        )
+                        .child(
+                            div().w(rpx(140.)).child(form_row(
+                                "端口",
+                                Input::new(&self.lp_port)
+                                    .small()
+                                    .aria_label("内置代理监听端口")
+                                    .accessibility_id("input-lp-port"),
+                            )),
                         ),
                 ),
             )
             .child(
-                section("MITM 证书")
+                section("conn-sec-local-ca", "MITM 证书")
                     .child(
                         div()
                             .flex()
                             .items_end()
                             .gap(px(8.))
                             .child(
-                                div()
-                                    .flex_1()
-                                    .child(form_row("CA 证书 (PEM)", Input::new(&self.lp_ca_cert).small())),
+                                div().flex_1().child(form_row(
+                                    "CA 证书 (PEM)",
+                                    Input::new(&self.lp_ca_cert)
+                                        .small()
+                                        .aria_label("CA 证书 PEM 路径")
+                                        .accessibility_id("input-lp-ca-cert"),
+                                )),
                             )
                             .child(
                                 Button::new("gen-ca")
@@ -1218,6 +1299,7 @@ impl ConnectionModalView {
                                     .loading(self.checking_local_ca)
                                     .disabled(self.busy.is_some() || self.checking_local_ca)
                                     .label("✓ 已信任")
+                                    .accessibility_label("本地 CA 已信任，点击重新检查")
                                     .tooltip("此 CA 已被本机系统信任（点击重新检查）")
                                     .on_click(cx.listener(|this, _, _, cx| this.check_local_ca_trust(true, cx)))
                             } else {
@@ -1231,9 +1313,17 @@ impl ConnectionModalView {
                                     .on_click(cx.listener(|this, _, _, cx| this.trust_ca(cx)))
                             }),
                     )
-                    .child(form_row("CA 私钥 (PEM)", Input::new(&self.lp_ca_key).small()))
+                    .child(form_row(
+                        "CA 私钥 (PEM)",
+                        Input::new(&self.lp_ca_key)
+                            .small()
+                            .aria_label("CA 私钥 PEM 路径")
+                            .accessibility_id("input-lp-ca-key"),
+                    ))
                     .child(
                         div()
+                            .id("conn-local-ca-status")
+                            .role(Role::Status)
                             .p(px(8.))
                             .rounded(px(6.))
                             .bg(if local_ca_trusted == Some(false) {
@@ -1259,17 +1349,20 @@ impl ConnectionModalView {
                                     } else {
                                         muted
                                     })
-                                    .child(if !cert_exists {
-                                        "证书文件不存在，启动时会自动生成"
-                                    } else if self.checking_local_ca {
-                                        "正在检查本机系统信任状态…"
-                                    } else if local_ca_trusted == Some(true) {
-                                        "✓ 证书已存在，且已被本机系统信任"
-                                    } else if local_ca_trusted == Some(false) {
-                                        "⚠ 证书已存在，但尚未被本机系统信任。本机通过该代理抓包时需先信任此 CA"
-                                    } else {
-                                        "证书已存在。设备需信任此 CA，否则解密 HTTPS 时会报证书错误"
-                                    }),
+                                    .child(a11y_text(
+                                        "conn-local-ca-status-text",
+                                        if !cert_exists {
+                                            "证书文件不存在，启动时会自动生成"
+                                        } else if self.checking_local_ca {
+                                            "正在检查本机系统信任状态…"
+                                        } else if local_ca_trusted == Some(true) {
+                                            "✓ 证书已存在，且已被本机系统信任"
+                                        } else if local_ca_trusted == Some(false) {
+                                            "⚠ 证书已存在，但尚未被本机系统信任。本机通过该代理抓包时需先信任此 CA"
+                                        } else {
+                                            "证书已存在。设备需信任此 CA，否则解密 HTTPS 时会报证书错误"
+                                        },
+                                    )),
                             )
                             .when(cert_exists, |d| {
                                 d.child(
@@ -1279,12 +1372,21 @@ impl ConnectionModalView {
                                         .loading(self.checking_local_ca)
                                         .disabled(self.busy.is_some() || self.checking_local_ca)
                                         .label("重新检查")
+                                        .accessibility_label("重新检查本地 CA 信任状态")
                                         .on_click(cx.listener(|this, _, _, cx| this.check_local_ca_trust(true, cx))),
                                 )
                             }),
                     ),
             )
-            .child(section("数据存储").child(form_row("SQLite 数据库", Input::new(&self.lp_db_file).small())))
+            .child(
+                section("conn-sec-storage", "数据存储").child(form_row(
+                    "SQLite 数据库",
+                    Input::new(&self.lp_db_file)
+                        .small()
+                        .aria_label("SQLite 数据库路径")
+                        .accessibility_id("input-lp-db-file"),
+                )),
+            )
             .child(
                 div()
                     .flex()
@@ -1295,11 +1397,13 @@ impl ConnectionModalView {
                             Button::new("toggle-advanced")
                                 .xsmall()
                                 .ghost()
+                                .aria_expanded(self.show_advanced)
                                 .label(if self.show_advanced {
                                     "▾ 高级设置"
                                 } else {
                                     "▸ 高级设置"
                                 })
+                                .accessibility_label("高级设置")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.show_advanced = !this.show_advanced;
                                     cx.notify();
@@ -1324,7 +1428,9 @@ impl ConnectionModalView {
                     .min_w_0()
                     .text_xs()
                     .text_color(warning)
-                    .when(status.running && restart_needed, |d| d.child("配置已修改，重启后生效")),
+                    .when(status.running && restart_needed, |d| {
+                        d.child(a11y_text("conn-restart-needed", "配置已修改，重启后生效"))
+                    }),
             )
             .child(
                 div().flex().flex_none().gap(px(8.)).child(
@@ -1361,8 +1467,10 @@ impl ConnectionModalView {
         let ca_trusted = ca_known_ready.then_some(self.remote_ca_trusted).flatten();
         let show_warn_card = ca_known_missing || ca_trusted == Some(false);
 
-        let remote_ca_section = section("MITM 证书").child(
+        let remote_ca_section = section("conn-sec-remote-ca", "MITM 证书").child(
             div()
+                .id("conn-remote-ca-status")
+                .role(Role::Status)
                 .p(px(10.))
                 .rounded(px(6.))
                 .bg(if show_warn_card { warn_bg } else { theme.secondary })
@@ -1387,19 +1495,22 @@ impl ConnectionModalView {
                                 } else {
                                     muted
                                 })
-                                .child(if ca_known_missing {
-                                    "⚠ 远程服务端未配置 MITM CA，无法对 HTTPS 流量进行 MITM 解密和明文抓取（仅按普通隧道转发）"
-                                } else if ca_trusted == Some(true) {
-                                    "✓ 远程服务端已配置 MITM CA，且已被本机系统信任"
-                                } else if ca_trusted == Some(false) {
-                                    "⚠ 远程服务端已配置 MITM CA，但尚未被本机系统信任。本机通过该代理抓包时需先信任此 CA"
-                                } else if ca_known_ready {
-                                    "● 远程服务端已配置 MITM CA。本机通过该代理抓包时，需信任此 CA"
-                                } else if self.checking_remote_ca {
-                                    "正在检查远程服务端 CA 与本机系统信任状态…"
-                                } else {
-                                    "从远程服务端拉取 CA 证书并检查或安装到当前用户的系统信任库"
-                                }),
+                                .child(a11y_text(
+                                    "conn-remote-ca-status-text",
+                                    if ca_known_missing {
+                                        "⚠ 远程服务端未配置 MITM CA，无法对 HTTPS 流量进行 MITM 解密和明文抓取（仅按普通隧道转发）"
+                                    } else if ca_trusted == Some(true) {
+                                        "✓ 远程服务端已配置 MITM CA，且已被本机系统信任"
+                                    } else if ca_trusted == Some(false) {
+                                        "⚠ 远程服务端已配置 MITM CA，但尚未被本机系统信任。本机通过该代理抓包时需先信任此 CA"
+                                    } else if ca_known_ready {
+                                        "● 远程服务端已配置 MITM CA。本机通过该代理抓包时，需信任此 CA"
+                                    } else if self.checking_remote_ca {
+                                        "正在检查远程服务端 CA 与本机系统信任状态…"
+                                    } else {
+                                        "从远程服务端拉取 CA 证书并检查或安装到当前用户的系统信任库"
+                                    },
+                                )),
                         )
                         .child(
                             div()
@@ -1433,6 +1544,7 @@ impl ConnectionModalView {
                                         .outline()
                                         .disabled(true)
                                         .label("✓ 已信任")
+                                        .accessibility_label("远程 CA 已信任")
                                         .tooltip("远程 CA 已被本机系统信任")
                                 } else {
                                     Button::new("trust-remote-ca")
@@ -1453,16 +1565,18 @@ impl ConnectionModalView {
                 )
                 .when(ca_known_missing, |d| {
                     d.child(
-                        div()
-                            .text_xs()
-                            .text_color(warn_fg)
-                            .child("请在远程服务端启动参数中添加 --mitm-ca-cert <证书.pem> --mitm-ca-key <私钥.pem> 后重启。"),
+                        div().text_xs().text_color(warn_fg).child(a11y_text(
+                            "conn-remote-ca-missing-hint",
+                            "请在远程服务端启动参数中添加 --mitm-ca-cert <证书.pem> --mitm-ca-key <私钥.pem> 后重启。",
+                        )),
                     )
                 }),
         );
 
         let content = div()
             .id("profile-scroll")
+            .role(Role::TabPanel)
+            .aria_label("远程连接配置")
             .flex_1()
             .min_h_0()
             .overflow_y_scrollbar()
@@ -1471,27 +1585,49 @@ impl ConnectionModalView {
             .flex_col()
             .gap(px(12.))
             .child(hint(
+                "conn-remote-intro",
                 "连接到另一台机器上运行的 rust_http_proxy（需开启 --mitm-users），通过 HTTP 管理接口查看和管理",
                 muted,
             ))
-            .child(form_row("名称", Input::new(&self.name_input).small()))
-            .child(form_row("服务地址", Input::new(&self.origin_input).small()))
+            .child(form_row(
+                "名称",
+                Input::new(&self.name_input)
+                    .small()
+                    .aria_label("远程连接名称")
+                    .accessibility_id("input-prof-name"),
+            ))
+            .child(form_row(
+                "服务地址",
+                Input::new(&self.origin_input)
+                    .small()
+                    .aria_label("远程服务地址")
+                    .accessibility_id("input-prof-origin"),
+            ))
             .child(
                 div()
                     .flex()
                     .gap(px(10.))
                     .child(
-                        div()
-                            .flex_1()
-                            .child(form_row("用户名", Input::new(&self.user_input).small())),
+                        div().flex_1().child(form_row(
+                            "用户名",
+                            Input::new(&self.user_input)
+                                .small()
+                                .aria_label("远程管理用户名")
+                                .accessibility_id("input-prof-user"),
+                        )),
                     )
                     .child(
-                        div()
-                            .flex_1()
-                            .child(form_row("密码", Input::new(&self.pass_input).small().mask_toggle())),
+                        div().flex_1().child(form_row(
+                            "密码",
+                            Input::new(&self.pass_input)
+                                .small()
+                                .mask_toggle()
+                                .aria_label("远程管理密码")
+                                .accessibility_id("input-prof-pass"),
+                        )),
                     ),
             )
-            .child(hint(format!("密码保存在{password_store}，可在设置中更改"), muted))
+            .child(hint("conn-pw-store-hint", format!("密码保存在{password_store}，可在设置中更改"), muted))
             .child(crate::ui::pref_switch_row(
                 "accept-invalid-certs",
                 "允许自签 HTTPS 证书",
@@ -1508,15 +1644,23 @@ impl ConnectionModalView {
 
         let delete_controls = if self.confirm_delete_profile {
             div()
+                .id("conn-del-confirm")
+                .role(Role::Alert)
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .child(div().text_xs().text_color(theme.danger).child("确认删除此连接？"))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.danger)
+                        .child(a11y_text("conn-del-confirm-text", "确认删除此连接？")),
+                )
                 .child(
                     Button::new("delete-profile-ok")
                         .small()
                         .danger()
                         .label("删除")
+                        .accessibility_label("确认删除此远程连接")
                         .on_click(cx.listener(|this, _, window, cx| this.delete_selected_profile(window, cx))),
                 )
                 .child(
@@ -1524,18 +1668,20 @@ impl ConnectionModalView {
                         .small()
                         .ghost()
                         .label("取消")
+                        .accessibility_label("取消删除远程连接")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.confirm_delete_profile = false;
                             cx.notify();
                         })),
                 )
         } else {
-            div().child(
+            div().id("conn-del-wrap").child(
                 Button::new("delete-profile")
                     .danger()
                     .ghost()
                     .small()
                     .label("删除")
+                    .accessibility_label("删除此远程连接")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.confirm_delete_profile = true;
                         cx.notify();
@@ -1584,9 +1730,14 @@ impl ConnectionModalView {
     }
 }
 
-fn list_item(id: impl Into<gpui::ElementId>, selected: bool, active_bg: Hsla) -> gpui::Stateful<Div> {
+fn list_item(
+    id: impl Into<gpui::ElementId>, selected: bool, label: impl Into<SharedString>, active_bg: Hsla,
+) -> Stateful<Div> {
     div()
         .id(id)
+        .role(Role::Tab)
+        .aria_selected(selected)
+        .aria_label(label)
         .px(px(10.))
         .py(px(8.))
         .rounded(px(6.))
@@ -1614,14 +1765,21 @@ fn item_title(title: impl Into<SharedString>, is_current: bool, success: Hsla) -
         .when(is_current, |d| d.child(div().flex_shrink_0().text_xs().text_color(success).child("当前")))
 }
 
-fn section(title: &'static str) -> Div {
+fn section(id: &'static str, title: &'static str) -> Stateful<Div> {
     div()
+        .id(id)
+        .role(Role::Region)
+        .aria_label(title)
         .flex()
         .flex_col()
         .gap(px(8.))
-        .child(div().text_xs().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+        .child(
+            a11y_heading(format!("{id}-heading"), 2, title)
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD),
+        )
 }
 
-fn hint(text: impl Into<SharedString>, muted: Hsla) -> Div {
-    div().text_xs().text_color(muted).child(text.into())
+fn hint(id: &'static str, text: impl Into<SharedString>, muted: Hsla) -> Div {
+    div().text_xs().text_color(muted).child(a11y_text(id, text))
 }

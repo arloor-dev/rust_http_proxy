@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use gpui::{
     AppContext as _, Context, Entity, EventEmitter, ImageSource, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, Render, RenderImage, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    ParentElement as _, Pixels, Render, RenderImage, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _,
     Styled as _, Subscription, Window, div, img, point, prelude::FluentBuilder as _, px,
 };
 use gpui_component::ActiveTheme as _;
@@ -15,15 +15,17 @@ use gpui_component::scroll::ScrollableElement as _;
 
 use crate::clipboard::{copy_base64_image_to_clipboard, copy_text_to_clipboard};
 use crate::format::{
-    format_bytes, format_client_addr, format_duration, format_headers, is_sensitive_header, pretty_body, to_curl,
-    to_http_response,
+    format_bytes, format_capture_state, format_client_addr, format_duration, format_headers, is_sensitive_header,
+    pretty_body, to_curl, to_http_response,
 };
 use crate::model::{HeaderOp, RecordDetail, RecordSummary, StubMode};
 use crate::sse::{
     LARGE_SSE_BYTES, SSE_PREVIEW_LINES, is_event_stream, limit_pretty_lines, parse_sse_frames, summarize_sse_data,
 };
 use crate::ui::scaled::{mono_text_size, rpx};
-use crate::ui::{badge_pill, capture_state_badge, method_badge, render_image_from_base64, status_badge};
+use crate::ui::{
+    a11y_heading, a11y_text, badge_pill, capture_state_badge, method_badge, render_image_from_base64, status_badge,
+};
 
 /// How close to the end the detail pane must be to count as "scrolled to the bottom".
 const BOTTOM_STICK_SLACK: Pixels = px(8.);
@@ -227,6 +229,9 @@ impl Render for DetailView {
 
         if let Some(loading) = &self.loading_summary {
             return div()
+                .id("detail-pane")
+                .role(Role::Complementary)
+                .aria_label("请求详情面板")
                 .size_full()
                 .flex()
                 .flex_col()
@@ -253,15 +258,18 @@ impl Render for DetailView {
                                 .xsmall()
                                 .ghost()
                                 .label("×")
+                                .accessibility_label("关闭详情面板")
                                 .on_click(cx.listener(|_, _, _, cx| cx.emit(DetailEvent::Close))),
                         ),
                 )
                 .child(
                     div()
+                        .id("det-loading-status")
+                        .role(Role::Status)
                         .p(px(16.))
                         .text_xs()
                         .text_color(muted)
-                        .child(format!("正在加载详情：{}", loading.full_url())),
+                        .child(a11y_text("det-loading-text", format!("正在加载详情：{}", loading.full_url()))),
                 )
                 .into_any_element();
         }
@@ -341,7 +349,36 @@ impl Render for DetailView {
         };
         let raw_image_copy = raw_body.clone();
 
+        let status_summary = format!(
+            "{} · {} · {}",
+            detail.summary.method,
+            detail
+                .summary
+                .status
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "进行中".to_owned()),
+            format_capture_state(&detail.summary.capture_state)
+        );
+        let meta_line = {
+            let mut parts = vec![format_client_addr(
+                &detail.summary.client_ip,
+                detail.summary.client_port,
+            )];
+            if !detail.summary.proxy_username.is_empty() {
+                parts.push(detail.summary.proxy_username.clone());
+            }
+            parts.push(format_duration(detail.summary.duration_ms));
+            parts.push(match &detail.response_version {
+                Some(rv) => format!("{} → {rv}", detail.request_version),
+                None => detail.request_version.clone(),
+            });
+            parts.join(" · ")
+        };
+
         div()
+            .id("detail-pane")
+            .role(Role::Complementary)
+            .aria_label("请求详情面板")
             .size_full()
             .flex()
             .flex_col()
@@ -363,6 +400,9 @@ impl Render for DetailView {
                             .justify_between()
                             .child(
                                 div()
+                                    .id("det-status-badges")
+                                    .role(Role::Status)
+                                    .aria_label(status_summary)
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
@@ -376,6 +416,7 @@ impl Render for DetailView {
                                     .ghost()
                                     .tooltip("关闭详情 (Esc)")
                                     .label("×")
+                                    .accessibility_label("关闭详情面板")
                                     .on_click(cx.listener(|_, _, _, cx| {
                                         cx.emit(DetailEvent::Close);
                                     })),
@@ -383,6 +424,9 @@ impl Render for DetailView {
                     )
                     .child(
                         div()
+                            .id("det-tabs")
+                            .role(Role::TabList)
+                            .aria_label("请求与响应标签")
                             .px(px(12.))
                             .pb(px(8.))
                             .flex()
@@ -390,6 +434,8 @@ impl Render for DetailView {
                             .child(
                                 Button::new("det-tab-req")
                                     .small()
+                                    .role(Role::Tab)
+                                    .toggled(is_req)
                                     .when(is_req, |b| b.primary())
                                     .when(!is_req, |b| b.outline())
                                     .label(format!(
@@ -408,6 +454,8 @@ impl Render for DetailView {
                             .child(
                                 Button::new("det-tab-res")
                                     .small()
+                                    .role(Role::Tab)
+                                    .toggled(!is_req)
                                     .when(!is_req, |b| b.primary())
                                     .when(is_req, |b| b.outline())
                                     .label(format!(
@@ -438,6 +486,8 @@ impl Render for DetailView {
                     .child(
                         div()
                             .id("detail-scroll")
+                            .role(Role::TabPanel)
+                            .aria_label(if is_req { "Request 详情" } else { "Response 详情" })
                             .size_full()
                             .flex()
                             .flex_col()
@@ -454,37 +504,34 @@ impl Render for DetailView {
                                     .child(
                                         // URL & Meta
                                         div()
+                                            .id("det-meta")
+                                            .role(Role::Region)
+                                            .aria_label("请求元数据")
                                             .p(px(8.))
                                             .rounded(px(6.))
                                             .bg(secondary.opacity(0.45))
                                             .flex()
                                             .flex_col()
                                             .gap(px(4.))
-                                            .child(div().text_xs().font_weight(gpui::FontWeight::MEDIUM).child(url))
                                             .child(
                                                 div()
-                                                    .flex()
-                                                    .flex_wrap()
-                                                    .gap(px(10.))
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .child(a11y_text("det-url", url)),
+                                            )
+                                            .child(
+                                                div()
                                                     .text_xs()
                                                     .text_color(muted)
-                                                    .child(format_client_addr(
-                                                        &detail.summary.client_ip,
-                                                        detail.summary.client_port,
-                                                    ))
-                                                    .when(!detail.summary.proxy_username.is_empty(), |d| {
-                                                        d.child(detail.summary.proxy_username.clone())
-                                                    })
-                                                    .child(format_duration(detail.summary.duration_ms))
-                                                    .child(match &detail.response_version {
-                                                        Some(rv) => format!("{} → {rv}", detail.request_version),
-                                                        None => detail.request_version.clone(),
-                                                    }),
+                                                    .child(a11y_text("det-meta-line", meta_line)),
                                             ),
                                     )
                                     .child(
                                         // Action bar
                                         div()
+                                            .id("det-actions")
+                                            .role(Role::Toolbar)
+                                            .aria_label("请求操作")
                                             .flex()
                                             .flex_wrap()
                                             .gap(px(6.))
@@ -493,16 +540,20 @@ impl Render for DetailView {
                                                     .xsmall()
                                                     .primary()
                                                     .label("✦ 创建 Stub")
+                                                    .accessibility_label("基于此请求创建 Stub 规则")
                                                     .on_click(cx.listener(move |_, _, _, cx| {
                                                         cx.emit(DetailEvent::CreateStub(stub_detail.clone()));
                                                     })),
                                             )
                                             .child(
-                                                Button::new("det-replay").xsmall().outline().label("▶ 重放").on_click(
-                                                    cx.listener(move |_, _, _, cx| {
+                                                Button::new("det-replay")
+                                                    .xsmall()
+                                                    .outline()
+                                                    .label("▶ 重放")
+                                                    .accessibility_label("重放此请求")
+                                                    .on_click(cx.listener(move |_, _, _, cx| {
                                                         cx.emit(DetailEvent::Replay(replay_detail.clone()));
-                                                    }),
-                                                ),
+                                                    })),
                                             )
                                             .child(
                                                 Button::new("det-copy-url")
@@ -590,6 +641,9 @@ impl Render for DetailView {
                                         };
                                         el.child(
                                             div()
+                                                .id("det-stub-info")
+                                                .role(Role::Status)
+                                                .aria_label("Stub 命中说明")
                                                 .p(px(8.))
                                                 .rounded(px(6.))
                                                 .bg(primary.opacity(0.10))
@@ -598,14 +652,20 @@ impl Render for DetailView {
                                                 .flex()
                                                 .flex_col()
                                                 .gap(px(4.))
-                                                .child(
-                                                    div().text_xs().font_weight(gpui::FontWeight::SEMIBOLD).child(
+                                                .child(div().text_xs().font_weight(gpui::FontWeight::SEMIBOLD).child(
+                                                    a11y_text(
+                                                        "det-stub-title",
                                                         format!("mitm-stub · {source_label}{rule_count_suffix}"),
                                                     ),
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(muted)
+                                                        .child(a11y_text("det-stub-desc", mode_desc)),
                                                 )
-                                                .child(div().text_xs().text_color(muted).child(mode_desc))
                                                 .when_some(stub.upstream.as_ref(), |d, up| {
-                                                    d.child(div().text_xs().child(up.clone()))
+                                                    d.child(div().text_xs().child(a11y_text("det-stub-up", up.clone())))
                                                 })
                                                 .when(!edits.is_empty(), |d| {
                                                     d.child(div().flex().flex_wrap().gap(px(4.)).children(
@@ -632,6 +692,7 @@ impl Render for DetailView {
                                                 Button::new("det-hdr-toggle")
                                                     .xsmall()
                                                     .ghost()
+                                                    .aria_expanded(!self.headers_collapsed)
                                                     .label(format!(
                                                         "{} Headers ({})",
                                                         if self.headers_collapsed { "▸" } else { "▾" },
@@ -640,6 +701,11 @@ impl Render for DetailView {
                                                         } else {
                                                             format!("{}/{}", visible_headers.len(), headers.len())
                                                         }
+                                                    ))
+                                                    .accessibility_label(format!(
+                                                        "{} Headers（共 {} 条）",
+                                                        if self.headers_collapsed { "展开" } else { "折叠" },
+                                                        headers.len()
                                                     ))
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.headers_collapsed = !this.headers_collapsed;
@@ -659,7 +725,9 @@ impl Render for DetailView {
                                                                 div().w(rpx(150.)).child(
                                                                     Input::new(&self.header_filter)
                                                                         .xsmall()
-                                                                        .cleanable(true),
+                                                                        .cleanable(true)
+                                                                        .aria_label("筛选 Header")
+                                                                        .accessibility_id("input-det-header-filter"),
                                                                 ),
                                                             )
                                                         },
@@ -670,6 +738,7 @@ impl Render for DetailView {
                                                             .ghost()
                                                             .disabled(headers.is_empty())
                                                             .label("复制")
+                                                            .accessibility_label("复制全部 Headers")
                                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                                 this.copy_text(&all_headers_copy, "Headers", cx);
                                                             })),
@@ -679,13 +748,22 @@ impl Render for DetailView {
                                     .when(!self.headers_collapsed, |el| {
                                         el.child(
                                             div()
+                                                .id("det-headers-list")
+                                                .role(Role::List)
+                                                .aria_label("Headers 列表")
                                                 .rounded(px(6.))
                                                 .border_1()
                                                 .border_color(border)
                                                 .flex()
                                                 .flex_col()
                                                 .when(headers.is_empty(), |d| {
-                                                    d.child(div().p(px(8.)).text_xs().text_color(muted).child("(none)"))
+                                                    d.child(
+                                                        div()
+                                                            .p(px(8.))
+                                                            .text_xs()
+                                                            .text_color(muted)
+                                                            .child(a11y_text("det-hdrs-empty", "(none)")),
+                                                    )
                                                 })
                                                 .when(!headers.is_empty() && visible_headers.is_empty(), |d| {
                                                     d.child(
@@ -693,7 +771,7 @@ impl Render for DetailView {
                                                             .p(px(8.))
                                                             .text_xs()
                                                             .text_color(muted)
-                                                            .child("没有匹配的 Header"),
+                                                            .child(a11y_text("det-hdrs-nomatch", "没有匹配的 Header")),
                                                     )
                                                 })
                                                 .children(visible_headers.into_iter().map(|(index, (name, value))| {
@@ -722,6 +800,8 @@ impl Render for DetailView {
                                                     let name_label = name.clone();
 
                                                     div()
+                                                        .id(SharedString::from(format!("det-hdr-row-{index}")))
+                                                        .role(Role::ListItem)
                                                         .px(px(8.))
                                                         .py(px(5.))
                                                         .border_b_1()
@@ -743,7 +823,7 @@ impl Render for DetailView {
                                                                         .max_w_full()
                                                                         .text_xs()
                                                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                                        .child(name.clone()),
+                                                                        .child(a11y_text("k", name.clone())),
                                                                 )
                                                                 .when(from_stub, |d| {
                                                                     d.child(badge_pill(
@@ -759,7 +839,7 @@ impl Render for DetailView {
                                                                 .min_w_0()
                                                                 .text_xs()
                                                                 .text_color(muted)
-                                                                .child(value.clone()),
+                                                                .child(a11y_text("v", value.clone())),
                                                         )
                                                         .child(
                                                             Button::new(SharedString::from(format!("hdr-cp-{index}")))
@@ -767,6 +847,7 @@ impl Render for DetailView {
                                                                 .xsmall()
                                                                 .ghost()
                                                                 .label("复制")
+                                                                .accessibility_label(format!("复制 Header {name}"))
                                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                                     this.copy_text(&kv_copy, &name_label, cx);
                                                                 })),
@@ -787,16 +868,18 @@ impl Render for DetailView {
                                                     .items_center()
                                                     .gap(px(6.))
                                                     .child(
-                                                        div()
+                                                        a11y_heading("det-body-heading", 2, "Body")
                                                             .text_xs()
-                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                            .child("Body"),
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD),
                                                     )
-                                                    .child(div().text_xs().text_color(muted).child(format!(
-                                                        "{}{}{}",
-                                                        format_bytes(body_bytes.max(0) as u64),
-                                                        if truncated { " · 已截断" } else { "" },
-                                                        image_media.map(|m| format!(" · {m}")).unwrap_or_default()
+                                                    .child(div().text_xs().text_color(muted).child(a11y_text(
+                                                        "det-body-meta",
+                                                        format!(
+                                                            "{}{}{}",
+                                                            format_bytes(body_bytes.max(0) as u64),
+                                                            if truncated { " · 已截断" } else { "" },
+                                                            image_media.map(|m| format!(" · {m}")).unwrap_or_default()
+                                                        ),
                                                     ))),
                                             )
                                             .child(
@@ -808,9 +891,11 @@ impl Render for DetailView {
                                                         d.child(
                                                             Button::new("det-wrap")
                                                                 .xsmall()
+                                                                .toggled(self.wrap_body)
                                                                 .when(self.wrap_body, |b| b.primary())
                                                                 .when(!self.wrap_body, |b| b.outline())
                                                                 .label("换行")
+                                                                .accessibility_label("自动换行")
                                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                                     this.wrap_body = !this.wrap_body;
                                                                     this.sync_body_view(window, cx);
@@ -822,6 +907,7 @@ impl Render for DetailView {
                                                         d.child(
                                                             Button::new("det-pretty")
                                                                 .xsmall()
+                                                                .toggled(self.pretty)
                                                                 .when(self.pretty, |b| b.primary())
                                                                 .when(!self.pretty, |b| b.outline())
                                                                 .label(if event_stream {
@@ -857,6 +943,7 @@ impl Render for DetailView {
                                                             .ghost()
                                                             .disabled(raw_body.is_empty())
                                                             .label("复制")
+                                                            .accessibility_label("复制 Body 内容")
                                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                                 this.copy_text(&body_copy_text, "Body", cx);
                                                             }))
@@ -866,18 +953,22 @@ impl Render for DetailView {
                                     .when_some(note, |el, n| {
                                         el.child(
                                             div()
+                                                .id("det-body-note")
+                                                .role(Role::Note)
                                                 .p(px(8.))
                                                 .rounded(px(6.))
                                                 .bg(secondary)
                                                 .text_xs()
                                                 .text_color(muted)
-                                                .child(n.to_owned()),
+                                                .child(a11y_text("det-body-note-text", n.to_owned())),
                                         )
                                     })
                                     .child(if let Some((render_img, w, h)) = self.cached_image.clone() {
                                         let zoom_img = render_img.clone();
                                         div()
                                             .id("det-img-preview")
+                                            .role(Role::Button)
+                                            .aria_label(format!("预览图片 {w} × {h}，点击查看大图"))
                                             .p(px(8.))
                                             .rounded(px(6.))
                                             .border_1()
@@ -912,19 +1003,26 @@ impl Render for DetailView {
                                                 Editor::new(&self.body_editor)
                                                     .h(rpx(360.))
                                                     .text_size(mono_text_size(cx))
-                                                    .readonly(true),
+                                                    .readonly(true)
+                                                    .aria_label(if is_req {
+                                                        "请求 Body 内容"
+                                                    } else {
+                                                        "响应 Body 内容"
+                                                    }),
                                             )
                                             .into_any_element()
                                     })
                                     .when_some(detail.error.clone(), |el, err| {
                                         el.child(
                                             div()
+                                                .id("det-error")
+                                                .role(Role::Alert)
                                                 .p(px(8.))
                                                 .rounded(px(6.))
                                                 .bg(danger.opacity(0.15))
                                                 .text_xs()
                                                 .text_color(danger)
-                                                .child(err),
+                                                .child(a11y_text("det-error-text", err)),
                                         )
                                     }),
                             ),
@@ -944,16 +1042,21 @@ impl DetailView {
 
         if frames.is_empty() {
             return div()
+                .id("det-sse-empty")
+                .role(Role::Status)
                 .p(px(16.))
                 .rounded(px(6.))
                 .border_1()
                 .border_color(border)
                 .text_xs()
                 .text_color(muted)
-                .child("等待首个事件…");
+                .child(a11y_text("det-sse-empty-text", "等待首个事件…"));
         }
 
         div()
+            .id("det-sse-list")
+            .role(Role::List)
+            .aria_label("SSE 事件列表")
             .flex()
             .flex_col()
             .gap(px(8.))
@@ -989,6 +1092,8 @@ impl DetailView {
                 };
 
                 div()
+                    .id(SharedString::from(format!("sse-card-{index}")))
+                    .role(Role::ListItem)
                     .rounded(px(6.))
                     .border_1()
                     .border_color(if frame.pending { theme.primary } else { border })
@@ -1010,25 +1115,33 @@ impl DetailView {
                                     .items_center()
                                     .gap(px(6.))
                                     .child(badge_pill(format!("#{}", index + 1), theme.secondary, muted))
-                                    .child(div().text_xs().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .child(a11y_text("title", format!("#{} {title}", index + 1))),
+                                    )
                                     .when(is_large, |d| {
                                         d.child(
                                             div()
                                                 .text_xs()
                                                 .text_color(muted)
-                                                .child(format_bytes(frame.data.len() as u64)),
+                                                .child(a11y_text("size", format_bytes(frame.data.len() as u64))),
                                         )
                                     })
                                     .when_some(frame.id.clone(), |d, id| {
+                                        d.child(div().text_xs().text_color(muted).child(a11y_text(
+                                            "ev-id",
+                                            format!("id: {}", if id.is_empty() { "(empty)" } else { &id }),
+                                        )))
+                                    })
+                                    .when_some(frame.retry, |d, r| {
                                         d.child(
                                             div()
                                                 .text_xs()
                                                 .text_color(muted)
-                                                .child(format!("id: {}", if id.is_empty() { "(empty)" } else { &id })),
+                                                .child(a11y_text("retry", format!("retry: {r}ms"))),
                                         )
-                                    })
-                                    .when_some(frame.retry, |d, r| {
-                                        d.child(div().text_xs().text_color(muted).child(format!("retry: {r}ms")))
                                     })
                                     .when(frame.pending, |d| {
                                         d.child(badge_pill("接收中", theme.primary.opacity(0.2), theme.primary))
@@ -1043,7 +1156,13 @@ impl DetailView {
                                             Button::new(SharedString::from(format!("sse-exp-{index}")))
                                                 .xsmall()
                                                 .ghost()
+                                                .aria_expanded(expanded)
                                                 .label(if expanded { "收起" } else { "展开" })
+                                                .accessibility_label(format!(
+                                                    "{}事件 #{}",
+                                                    if expanded { "收起" } else { "展开" },
+                                                    index + 1
+                                                ))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.sse_expanded.insert(index, !expanded);
                                                     cx.notify();
@@ -1056,6 +1175,7 @@ impl DetailView {
                                                 .xsmall()
                                                 .ghost()
                                                 .label("复制")
+                                                .accessibility_label(format!("复制事件 #{}", index + 1))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.copy_text(&copy_payload, &format!("事件 #{}", index + 1), cx);
                                                 })),
@@ -1063,18 +1183,18 @@ impl DetailView {
                                     }),
                             ),
                     )
-                    .children(frame.comments.iter().map(|c| {
+                    .children(frame.comments.iter().enumerate().map(|(ci, c)| {
+                        div().text_xs().text_color(muted).child(a11y_text(
+                            SharedString::from(format!("cmt-{ci}")),
+                            format!(": {}", if c.is_empty() { "(heartbeat)" } else { c }),
+                        ))
+                    }))
+                    .children(frame.unknown_fields.iter().enumerate().map(|(ui, (k, v))| {
                         div()
                             .text_xs()
                             .text_color(muted)
-                            .child(format!(": {}", if c.is_empty() { "(heartbeat)" } else { c }))
+                            .child(a11y_text(SharedString::from(format!("unk-{ui}")), format!("{k}: {v}")))
                     }))
-                    .children(
-                        frame
-                            .unknown_fields
-                            .iter()
-                            .map(|(k, v)| div().text_xs().text_color(muted).child(format!("{k}: {v}"))),
-                    )
                     .when_some(summary, |el, sum| {
                         el.when(!sum.facts.is_empty() || !sum.large_fields.is_empty(), |d| {
                             d.child(
@@ -1098,13 +1218,21 @@ impl DetailView {
                         })
                     })
                     .when_some(preview, |el, (text, hidden_lines, total_lines)| {
-                        el.child(div().p(px(8.)).rounded(px(4.)).bg(theme.background).text_xs().child(
-                            if text.is_empty() {
-                                "(empty data)".to_owned()
-                            } else {
-                                text
-                            },
-                        ))
+                        el.child(
+                            div()
+                                .p(px(8.))
+                                .rounded(px(4.))
+                                .bg(theme.background)
+                                .text_xs()
+                                .child(a11y_text(
+                                    "data",
+                                    if text.is_empty() {
+                                        "(empty data)".to_owned()
+                                    } else {
+                                        text
+                                    },
+                                )),
+                        )
                         .when(
                             hidden_lines > 0 || (show_all && total_lines > SSE_PREVIEW_LINES),
                             |d| {
@@ -1115,16 +1243,24 @@ impl DetailView {
                                         .justify_between()
                                         .text_xs()
                                         .text_color(muted)
-                                        .child(if hidden_lines > 0 {
-                                            format!("预览前 {} 行 · 共 {} 行", total_lines - hidden_lines, total_lines)
-                                        } else {
-                                            format!("共 {total_lines} 行")
-                                        })
+                                        .child(a11y_text(
+                                            "lines",
+                                            if hidden_lines > 0 {
+                                                format!(
+                                                    "预览前 {} 行 · 共 {} 行",
+                                                    total_lines - hidden_lines,
+                                                    total_lines
+                                                )
+                                            } else {
+                                                format!("共 {total_lines} 行")
+                                            },
+                                        ))
                                         .child(if hidden_lines > 0 {
                                             Button::new(SharedString::from(format!("sse-all-{index}")))
                                                 .xsmall()
                                                 .ghost()
                                                 .label("显示全部")
+                                                .accessibility_label(format!("显示事件 #{} 全部内容", index + 1))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.sse_show_all.insert(index);
                                                     cx.notify();
@@ -1134,6 +1270,7 @@ impl DetailView {
                                                 .xsmall()
                                                 .ghost()
                                                 .label("仅预览")
+                                                .accessibility_label(format!("仅预览事件 #{}", index + 1))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.sse_show_all.remove(&index);
                                                     cx.notify();

@@ -10,14 +10,33 @@ pub mod stub_rules;
 use std::sync::Arc;
 
 use gpui::{
-    App, Div, ElementId, Hsla, IntoElement, ParentElement as _, RenderImage, SharedString, Styled as _, Window, div,
-    hsla, px,
+    App, Div, ElementId, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, RenderImage, Role,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Text, Window, div, hsla, px,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::Sizable as _;
 use gpui_component::switch::Switch;
 
 use crate::format::{StatusTone, format_capture_state, status_tone};
+
+/// Wrap a string in a GPUI [`Text`] element with an explicit stable [`ElementId`] so it is
+/// exposed as a `Role::Label` (`AXStaticText`) node in the accessibility tree.
+pub fn a11y_text(id: impl Into<ElementId>, value: impl Into<SharedString>) -> Text {
+    Text::new(id.into(), value.into())
+}
+
+/// A semantic heading container (`Role::Heading`) with an accessible text child.
+pub fn a11y_heading(id: impl Into<SharedString>, level: usize, title: impl Into<SharedString>) -> Stateful<Div> {
+    let id = id.into();
+    let title = title.into();
+    let text_id = SharedString::from(format!("{id}-text"));
+    div()
+        .id(id)
+        .role(Role::Heading)
+        .aria_level(level)
+        .aria_label(title.clone())
+        .child(Text::new(text_id.into(), title))
+}
 
 pub fn method_colors(method: &str, dark: bool) -> (Hsla, Hsla) {
     match method.to_ascii_uppercase().as_str() {
@@ -156,10 +175,17 @@ pub fn form_row(label: impl Into<SharedString>, control: impl IntoElement) -> Di
 }
 
 pub fn pref_switch_row(
-    id: impl Into<ElementId>, title: impl Into<SharedString>, subtitle: impl Into<SharedString>, checked: bool,
+    id: impl Into<SharedString>, title: impl Into<SharedString>, subtitle: impl Into<SharedString>, checked: bool,
     muted: Hsla, on_change: impl Fn(&bool, &mut Window, &mut App) + 'static,
-) -> Div {
+) -> Stateful<Div> {
+    let id = id.into();
+    let title = title.into();
+    let subtitle = subtitle.into();
+    let row_id = SharedString::from(format!("{id}-row"));
+    let title_id = SharedString::from(format!("{id}-title"));
+    let desc_id = SharedString::from(format!("{id}-desc"));
     div()
+        .id(row_id)
         .flex()
         .items_center()
         .justify_between()
@@ -175,14 +201,18 @@ pub fn pref_switch_row(
                     div()
                         .text_xs()
                         .font_weight(gpui::FontWeight::MEDIUM)
-                        .child(title.into()),
+                        .child(a11y_text(title_id, title.clone())),
                 )
-                .child(div().text_xs().text_color(muted).child(subtitle.into())),
+                .child(div().text_xs().text_color(muted).child(a11y_text(desc_id, subtitle))),
         )
         .child(
-            div()
-                .flex_none()
-                .child(Switch::new(id).small().checked(checked).on_change(on_change)),
+            div().flex_none().child(
+                Switch::new(id)
+                    .small()
+                    .checked(checked)
+                    .accessibility_label(title)
+                    .on_change(on_change),
+            ),
         )
 }
 

@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
-    prelude::FluentBuilder as _, px,
+    ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Toggled, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::Disableable as _;
@@ -21,8 +21,8 @@ use crate::model::{
     StubMode, StubRule, StubRules, StubVerdictKind,
 };
 use crate::rules_util::{describe_verdict, exact_rule_url, parse_exact_url, regex_from_exact_url, summarize_match};
-use crate::ui::badge_pill;
 use crate::ui::scaled::{modal_max_size, mono_text_size, rpx};
+use crate::ui::{a11y_heading, a11y_text, badge_pill};
 
 const STATUS_PRESETS: &[u16] = &[200, 204, 400, 401, 403, 404, 500, 502];
 const NO_BODY_STATUS: &[u16] = &[204, 205, 304];
@@ -842,6 +842,8 @@ impl Render for StubRulesView {
 
         div()
             .id("stub-rules-dialog")
+            .role(Role::Dialog)
+            .aria_label("Stub 规则管理")
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let ks = &event.keystroke;
                 if (ks.modifiers.platform || ks.modifiers.control)
@@ -892,15 +894,15 @@ impl Render for StubRulesView {
                             .items_center()
                             .gap(px(10.))
                             .child(
-                                div()
+                                a11y_heading("stub-title", 1, "Stub 规则")
                                     .flex_none()
                                     .text_base()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child("Stub 规则"),
+                                    .font_weight(gpui::FontWeight::SEMIBOLD),
                             )
-                            .child(div().min_w_0().text_xs().text_color(muted).child(
+                            .child(div().min_w_0().text_xs().text_color(muted).child(a11y_text(
+                                "stub-subtitle",
                                 "按顺序拦截 HTTPS 请求：返回静态响应、转发到替代上游，或修改 Header / 正文",
-                            )),
+                            ))),
                     )
                     .child(
                         div()
@@ -911,6 +913,7 @@ impl Render for StubRulesView {
                             .child(
                                 Button::new("stub-help-btn")
                                     .small()
+                                    .aria_expanded(self.show_help)
                                     .when(self.show_help, |b| b.primary())
                                     .when(!self.show_help, |b| b.outline())
                                     .label("执行顺序与短路规则")
@@ -924,6 +927,7 @@ impl Render for StubRulesView {
                                     .ghost()
                                     .small()
                                     .label("×")
+                                    .accessibility_label("关闭 Stub 规则")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.guard_switch(PendingSwitch::Close, window, cx);
                                     })),
@@ -933,6 +937,9 @@ impl Render for StubRulesView {
             .when(self.show_help, |el| {
                 el.child(
                     div()
+                        .id("stub-help-panel")
+                        .role(Role::Note)
+                        .aria_label("执行顺序与短路规则说明")
                         .px(px(16.))
                         .py(px(10.))
                         .bg(theme.secondary.opacity(0.6))
@@ -943,15 +950,29 @@ impl Render for StubRulesView {
                         .gap(px(3.))
                         .text_xs()
                         .text_color(muted)
-                        .child("1. 顺序：先配置文件规则，再按列表自上而下执行 UI 规则；配置文件规则命中后，UI 规则仍会继续执行。")
-                        .child("2. 响应来源与短路：第一条命中的「静态响应 / 替代上游」决定响应，后面再命中的同类规则整条跳过并标记为被屏蔽。")
-                        .child("3. 叠加：「原始服务」规则从不短路，命中即按顺序累积执行 Header / 正文修改。")
-                        .child("4. 测试 URL：在左上角输入 URL 可实时查看每条规则的生效状态；清空测试 URL 后可拖动排序。"),
+                        .child(a11y_text(
+                            "stub-help-1",
+                            "1. 顺序：先配置文件规则，再按列表自上而下执行 UI 规则；配置文件规则命中后，UI 规则仍会继续执行。",
+                        ))
+                        .child(a11y_text(
+                            "stub-help-2",
+                            "2. 响应来源与短路：第一条命中的「静态响应 / 替代上游」决定响应，后面再命中的同类规则整条跳过并标记为被屏蔽。",
+                        ))
+                        .child(a11y_text(
+                            "stub-help-3",
+                            "3. 叠加：「原始服务」规则从不短路，命中即按顺序累积执行 Header / 正文修改。",
+                        ))
+                        .child(a11y_text(
+                            "stub-help-4",
+                            "4. 测试 URL：在左上角输入 URL 可实时查看每条规则的生效状态；清空测试 URL 后可拖动排序。",
+                        )),
                 )
             })
             .when(self.pending_switch.is_some(), |el| {
                 el.child(
                     div()
+                        .id("stub-discard-warning")
+                        .role(Role::Alert)
                         .px(px(16.))
                         .py(px(8.))
                         .bg(theme.warning.opacity(0.18))
@@ -961,13 +982,10 @@ impl Render for StubRulesView {
                         .items_center()
                         .justify_between()
                         .gap(px(12.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_sm()
-                                .child("当前规则有尚未保存的更改，离开后这些修改将丢失。"),
-                        )
+                        .child(div().flex_1().min_w_0().text_sm().child(a11y_text(
+                            "stub-discard-text",
+                            "当前规则有尚未保存的更改，离开后这些修改将丢失。",
+                        )))
                         .child(
                             div()
                                 .flex()
@@ -1032,6 +1050,9 @@ impl StubRulesView {
         let active_bg = theme.accent;
 
         div()
+            .id("stub-left-pane")
+            .role(Role::Navigation)
+            .aria_label("Stub 规则列表栏")
             .w(rpx(370.))
             .flex_none()
             .border_r_1()
@@ -1049,10 +1070,13 @@ impl StubRulesView {
                     .items_center()
                     .gap(px(6.))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.probe_input).small().cleanable(true)),
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.probe_input)
+                                .small()
+                                .cleanable(true)
+                                .aria_label("测试匹配 URL")
+                                .accessibility_id("input-stub-probe"),
+                        ),
                     )
                     .child(
                         Button::new("stub-refresh")
@@ -1060,6 +1084,7 @@ impl StubRulesView {
                             .ghost()
                             .disabled(self.loading || self.list_busy)
                             .label("↻")
+                            .accessibility_label("刷新规则列表")
                             .tooltip("刷新规则列表")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.load_rules(false, window, cx);
@@ -1071,6 +1096,7 @@ impl StubRulesView {
                             .small()
                             .disabled(self.loading)
                             .label("+ 新建")
+                            .accessibility_label("新建 Stub 规则")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.guard_switch(PendingSwitch::NewBlank, window, cx);
                             })),
@@ -1079,6 +1105,8 @@ impl StubRulesView {
             .when(probing, |el| {
                 el.child(
                     div()
+                        .id("stub-probe-summary")
+                        .role(Role::Status)
                         .px(px(10.))
                         .py(px(8.))
                         .bg(theme.secondary.opacity(0.6))
@@ -1091,7 +1119,7 @@ impl StubRulesView {
                             (Some(err), _) => div()
                                 .text_xs()
                                 .text_color(theme.danger)
-                                .child(err.clone())
+                                .child(a11y_text("stub-probe-err", err.clone()))
                                 .into_any_element(),
                             (None, Some(res)) => div()
                                 .flex()
@@ -1107,7 +1135,7 @@ impl StubRulesView {
                                             div()
                                                 .text_xs()
                                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                                .child(summarize_match(res, ui_ids)),
+                                                .child(a11y_text("stub-probe-match", summarize_match(res, ui_ids))),
                                         )
                                         .child(
                                             div()
@@ -1118,6 +1146,7 @@ impl StubRulesView {
                                                     Switch::new("stub-only-active")
                                                         .xsmall()
                                                         .checked(self.only_active)
+                                                        .accessibility_label("只看生效规则")
                                                         .on_change(cx.listener(|this, checked, _, cx| {
                                                             this.only_active = *checked;
                                                             cx.notify();
@@ -1126,39 +1155,66 @@ impl StubRulesView {
                                                 .child(div().text_xs().text_color(muted).child("只看生效")),
                                         ),
                                 )
-                                .child(div().text_xs().text_color(muted).truncate().child(res.url.clone()))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .truncate()
+                                        .child(a11y_text("stub-probe-url", res.url.clone())),
+                                )
                                 .into_any_element(),
-                            (None, None) => div().text_xs().text_color(muted).child("正在计算…").into_any_element(),
+                            (None, None) => div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(a11y_text("stub-probe-calc", "正在计算…"))
+                                .into_any_element(),
                         }),
                 )
             })
             .child(
                 div()
                     .id("stub-rules-list-scroll")
+                    .role(Role::List)
+                    .aria_label("Stub 规则列表")
                     .flex_1()
                     .overflow_y_scrollbar()
                     .p(px(8.))
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .when(self.loading, |el| el.child(div().p(px(16.)).text_xs().text_color(muted).child("正在加载…")))
-                    .when(!self.loading && self.rules.file.is_empty() && self.rules.ui.is_empty(), |el| {
+                    .when(self.loading, |el| {
                         el.child(
                             div()
+                                .id("stub-loading")
+                                .role(Role::Status)
                                 .p(px(16.))
                                 .text_xs()
                                 .text_color(muted)
-                                .child("还没有规则，点击右上角「+ 新建」开始"),
+                                .child(a11y_text("stub-loading-text", "正在加载…")),
+                        )
+                    })
+                    .when(!self.loading && self.rules.file.is_empty() && self.rules.ui.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .id("stub-list-empty")
+                                .role(Role::Status)
+                                .p(px(16.))
+                                .text_xs()
+                                .text_color(muted)
+                                .child(a11y_text("stub-list-empty-text", "还没有规则，点击右上角「+ 新建」开始")),
                         )
                     })
                     .when(!visible_file.is_empty(), |el| {
                         el.child(
-                            div()
-                                .px(px(4.))
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(muted)
-                                .child(format!("配置文件 · {} 条 · 只读", visible_file.len())),
+                            a11y_heading(
+                                "stub-file-heading",
+                                2,
+                                format!("配置文件 · {} 条 · 只读", visible_file.len()),
+                            )
+                            .px(px(4.))
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(muted),
                         )
                         .children(visible_file.iter().map(|rule| {
                             let selected = self.selected_file.as_ref().map(|f| f.id == rule.id).unwrap_or(false);
@@ -1166,8 +1222,12 @@ impl StubRulesView {
                             let dimmed = verdict.as_ref().map(|(_, a, _)| !*a).unwrap_or(false);
                             let url_text = exact_rule_url(&rule.authority, &rule.path);
                             let rule_click = rule.clone();
+                            let item_label = format!("配置文件规则 {} · {}", url_text, rule.mode.label());
                             div()
                                 .id(SharedString::from(format!("stub-file-{}", rule.id)))
+                                .role(Role::Button)
+                                .aria_toggled(if selected { Toggled::True } else { Toggled::False })
+                                .aria_label(item_label)
                                 .px(px(8.))
                                 .py(px(7.))
                                 .rounded(px(6.))
@@ -1221,13 +1281,10 @@ impl StubRulesView {
                     })
                     .when(visible_ui_count > 0, |el| {
                         el.child(
-                            div()
-                                .px(px(4.))
-                                .pt(px(4.))
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(muted)
-                                .child(format!(
+                            a11y_heading(
+                                "stub-ui-heading",
+                                2,
+                                format!(
                                     "UI 规则 · {}/{} 已启用 · {}",
                                     enabled_ui_count,
                                     self.rules.ui.len(),
@@ -1236,7 +1293,13 @@ impl StubRulesView {
                                     } else {
                                         "可拖动排序"
                                     }
-                                )),
+                                ),
+                            )
+                            .px(px(4.))
+                            .pt(px(4.))
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(muted),
                         )
                         .children(self.rules.ui.iter().enumerate().filter_map(|(index, rule)| {
                             let hidden = self.only_active
@@ -1261,6 +1324,19 @@ impl StubRulesView {
                             };
                             let rule_click = rule.clone();
                             let rule_toggle = rule.clone();
+                            let rule_summary = format!(
+                                "规则 {} {} · {}{}{}",
+                                index + 1,
+                                label_text,
+                                rule.mode.label(),
+                                if rule.enabled { "" } else { "（已停用）" },
+                                if rule.note.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" · {}", rule.note)
+                                }
+                            );
+                            let sw_label = format!("启用规则 {} {}", index + 1, label_text);
                             let drag_payload = DraggedStubRule {
                                 id: rule.id.clone(),
                                 label: format!("规则 {} · {}", index + 1, label_text),
@@ -1268,6 +1344,7 @@ impl StubRulesView {
 
                             let row = div()
                                 .id(SharedString::from(format!("stub-ui-{}", rule.id)))
+                                .role(Role::ListItem)
                                 .px(px(8.))
                                 .py(px(7.))
                                 .rounded(px(6.))
@@ -1275,90 +1352,106 @@ impl StubRulesView {
                                 .border_color(if selected { theme.primary } else { border })
                                 .when(selected, |d| d.bg(active_bg))
                                 .when(dimmed, |d| d.opacity(0.55))
-                                .cursor_pointer()
                                 .when(reorderable, |d| {
                                     d.on_drag(drag_payload, |drag, _, _, cx| cx.new(|_| drag.clone()))
                                         .on_drop(cx.listener(move |this, dragged: &DraggedStubRule, _, cx| {
                                             this.move_rule_to(&dragged.id, index, cx);
                                         }))
                                 })
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.guard_switch(PendingSwitch::SelectUi(rule_click.clone()), window, cx);
-                                }))
                                 .flex()
                                 .items_start()
                                 .gap(px(8.))
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .w(px(22.))
-                                        .child(format!("{}", index + 1)),
-                                )
-                                .child(
-                                    div()
+                                        .id(SharedString::from(format!("stub-ui-sel-{}", rule.id)))
+                                        .role(Role::Button)
+                                        .aria_toggled(if selected { Toggled::True } else { Toggled::False })
+                                        .aria_label(rule_summary)
                                         .flex_1()
-                                        .overflow_hidden()
+                                        .min_w_0()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.guard_switch(PendingSwitch::SelectUi(rule_click.clone()), window, cx);
+                                        }))
                                         .flex()
-                                        .flex_col()
-                                        .gap(px(3.))
+                                        .items_start()
+                                        .gap(px(8.))
                                         .child(
                                             div()
                                                 .text_xs()
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .truncate()
-                                                .child(label_text),
+                                                .text_color(muted)
+                                                .w(px(22.))
+                                                .child(format!("{}", index + 1)),
                                         )
                                         .child(
                                             div()
+                                                .flex_1()
+                                                .overflow_hidden()
                                                 .flex()
-                                                .flex_wrap()
-                                                .items_center()
-                                                .gap(px(4.))
-                                                .child(mode_pill(rule.mode, rule.status, dark))
-                                                .when(rule.match_type == StubMatchType::Regex, |d| {
-                                                    d.child(badge_pill("正则", theme.secondary, muted))
-                                                })
-                                                .when(req_cnt > 0, |d| {
+                                                .flex_col()
+                                                .gap(px(3.))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .truncate()
+                                                        .child(label_text),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_wrap()
+                                                        .items_center()
+                                                        .gap(px(4.))
+                                                        .child(mode_pill(rule.mode, rule.status, dark))
+                                                        .when(rule.match_type == StubMatchType::Regex, |d| {
+                                                            d.child(badge_pill("正则", theme.secondary, muted))
+                                                        })
+                                                        .when(req_cnt > 0, |d| {
+                                                            d.child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(muted)
+                                                                    .child(format!("请求头 {req_cnt}")),
+                                                            )
+                                                        })
+                                                        .when(res_cnt > 0, |d| {
+                                                            d.child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(muted)
+                                                                    .child(format!("响应头 {res_cnt}")),
+                                                            )
+                                                        })
+                                                        .when(body_cnt > 0, |d| {
+                                                            d.child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(muted)
+                                                                    .child(format!("正文 {body_cnt}")),
+                                                            )
+                                                        })
+                                                        .when(shadowed, |d| {
+                                                            d.child(badge_pill(
+                                                                "被配置文件屏蔽",
+                                                                theme.warning.opacity(0.2),
+                                                                theme.warning,
+                                                            ))
+                                                        }),
+                                                )
+                                                .when(!rule.note.is_empty(), |d| {
                                                     d.child(
                                                         div()
                                                             .text_xs()
                                                             .text_color(muted)
-                                                            .child(format!("请求头 {req_cnt}")),
+                                                            .truncate()
+                                                            .child(rule.note.clone()),
                                                     )
                                                 })
-                                                .when(res_cnt > 0, |d| {
-                                                    d.child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(muted)
-                                                            .child(format!("响应头 {res_cnt}")),
-                                                    )
-                                                })
-                                                .when(body_cnt > 0, |d| {
-                                                    d.child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(muted)
-                                                            .child(format!("正文 {body_cnt}")),
-                                                    )
-                                                })
-                                                .when(shadowed, |d| {
-                                                    d.child(badge_pill(
-                                                        "被配置文件屏蔽",
-                                                        theme.warning.opacity(0.2),
-                                                        theme.warning,
-                                                    ))
+                                                .when_some(verdict, |d, (text, active, _)| {
+                                                    d.child(verdict_badge(&text, active, theme))
                                                 }),
-                                        )
-                                        .when(!rule.note.is_empty(), |d| {
-                                            d.child(
-                                                div().text_xs().text_color(muted).truncate().child(rule.note.clone()),
-                                            )
-                                        })
-                                        .when_some(verdict, |d, (text, active, _)| {
-                                            d.child(verdict_badge(&text, active, theme))
-                                        }),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -1370,6 +1463,7 @@ impl StubRulesView {
                                                 .xsmall()
                                                 .checked(rule.enabled)
                                                 .disabled(self.list_busy)
+                                                .accessibility_label(sw_label)
                                                 .on_change(cx.listener(move |this, _, _, cx| {
                                                     this.toggle_rule(rule_toggle.clone(), cx);
                                                 })),
@@ -1387,7 +1481,7 @@ impl StubRulesView {
                                 .justify_between()
                                 .text_xs()
                                 .text_color(muted)
-                                .child(format!("已隐藏 {hidden_count} 条未生效的规则"))
+                                .child(a11y_text("stub-hidden-count", format!("已隐藏 {hidden_count} 条未生效的规则")))
                                 .child(
                                     Button::new("stub-show-all")
                                         .xsmall()
@@ -1413,6 +1507,9 @@ impl StubRulesView {
         };
 
         div()
+            .id("stub-right-pane")
+            .role(Role::Region)
+            .aria_label("Stub 规则编辑区")
             .flex_1()
             .flex()
             .flex_col()
@@ -1420,6 +1517,8 @@ impl StubRulesView {
             .when_some(self.error.clone(), |el, err| {
                 el.child(
                     div()
+                        .id("stub-error")
+                        .role(Role::Alert)
                         .px(px(14.))
                         .py(px(8.))
                         .bg(danger.opacity(0.15))
@@ -1428,12 +1527,13 @@ impl StubRulesView {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .child(err)
+                        .child(a11y_text("stub-error-text", err))
                         .child(
                             Button::new("stub-err-x")
                                 .xsmall()
                                 .ghost()
                                 .label("×")
+                                .accessibility_label("关闭错误提示")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.error = None;
                                     cx.notify();
@@ -1444,12 +1544,14 @@ impl StubRulesView {
             .when_some(self.notice.clone(), |el, msg| {
                 el.child(
                     div()
+                        .id("stub-notice")
+                        .role(Role::Status)
                         .px(px(14.))
                         .py(px(8.))
                         .bg(success.opacity(0.15))
                         .text_color(success)
                         .text_xs()
-                        .child(msg),
+                        .child(a11y_text("stub-notice-text", msg)),
                 )
             })
             .child(if let Some(file) = &self.selected_file {
@@ -1459,6 +1561,8 @@ impl StubRulesView {
                     .into_any_element()
             } else {
                 div()
+                    .id("stub-editor-empty")
+                    .role(Role::Status)
                     .flex_1()
                     .flex()
                     .flex_col()
@@ -1466,7 +1570,12 @@ impl StubRulesView {
                     .justify_center()
                     .gap(px(12.))
                     .p(px(24.))
-                    .child(div().text_sm().text_color(muted).child("从左侧选择规则进行编辑，或"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(muted)
+                            .child(a11y_text("stub-editor-empty-text", "从左侧选择规则进行编辑，或")),
+                    )
                     .child(
                         Button::new("stub-empty-new")
                             .primary()
@@ -1489,6 +1598,8 @@ impl StubRulesView {
 
         div()
             .id("stub-file-view")
+            .role(Role::Region)
+            .aria_label("配置文件规则详情")
             .flex_1()
             .overflow_y_scrollbar()
             .p(px(16.))
@@ -1501,10 +1612,9 @@ impl StubRulesView {
                     .items_center()
                     .gap(px(8.))
                     .child(
-                        div()
+                        a11y_heading("stub-file-view-title", 2, "配置文件规则")
                             .text_base()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("配置文件规则"),
+                            .font_weight(gpui::FontWeight::SEMIBOLD),
                     )
                     .child(badge_pill("只读", theme.secondary, muted))
                     .child(mode_pill(file.mode, file.status, dark)),
@@ -1522,9 +1632,14 @@ impl StubRulesView {
                         div()
                             .text_xs()
                             .text_color(muted)
-                            .child("匹配请求（精确匹配，忽略 query）"),
+                            .child(a11y_text("stub-file-match-lbl", "匹配请求（精确匹配，忽略 query）")),
                     )
-                    .child(div().text_sm().font_weight(gpui::FontWeight::MEDIUM).child(url_text)),
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child(a11y_text("stub-file-match-url", url_text)),
+                    ),
             )
             .when_some(file.upstream.as_ref(), |el, upstream| {
                 let text = serde_json::to_string_pretty(upstream).unwrap_or_default();
@@ -1537,8 +1652,13 @@ impl StubRulesView {
                         .flex()
                         .flex_col()
                         .gap(px(4.))
-                        .child(div().text_xs().text_color(muted).child("替代上游配置"))
-                        .child(div().text_xs().child(text)),
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(a11y_text("stub-file-up-lbl", "替代上游配置")),
+                        )
+                        .child(div().text_xs().child(a11y_text("stub-file-up-val", text))),
                 )
             })
             .when_some(file.body.as_ref(), |el, body| {
@@ -1551,12 +1671,20 @@ impl StubRulesView {
                         .flex()
                         .flex_col()
                         .gap(px(4.))
-                        .child(div().text_xs().text_color(muted).child("静态响应 Body"))
-                        .child(div().text_xs().child(if body.is_empty() {
-                            "(empty)".to_owned()
-                        } else {
-                            body.clone()
-                        })),
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(a11y_text("stub-file-body-lbl", "静态响应 Body")),
+                        )
+                        .child(div().text_xs().child(a11y_text(
+                            "stub-file-body-val",
+                            if body.is_empty() {
+                                "(empty)".to_owned()
+                            } else {
+                                body.clone()
+                            },
+                        ))),
                 )
             })
             .when(!file.headers.is_empty(), |el| {
@@ -1569,19 +1697,24 @@ impl StubRulesView {
                         .flex()
                         .flex_col()
                         .gap(px(4.))
-                        .child(div().text_xs().text_color(muted).child("响应头"))
-                        .children(
-                            file.headers
-                                .iter()
-                                .map(|(k, v)| div().text_xs().child(format!("{k}: {v}"))),
-                        ),
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(a11y_text("stub-file-hdrs-lbl", "响应头")),
+                        )
+                        .children(file.headers.iter().enumerate().map(|(i, (k, v))| {
+                            div()
+                                .text_xs()
+                                .child(a11y_text(SharedString::from(format!("stub-file-hdr-{i}")), format!("{k}: {v}")))
+                        })),
                 )
             })
             .child(
                 div()
                     .text_xs()
                     .text_color(muted)
-                    .child("修改 --mitm-stub-config-file 指定的 YAML 并重启代理后生效。"),
+                    .child(a11y_text("stub-file-hint", "修改 --mitm-stub-config-file 指定的 YAML 并重启代理后生效。")),
             )
     }
 
@@ -1639,16 +1772,22 @@ impl StubRulesView {
                     .items_center()
                     .gap(px(8.))
                     .child(
-                        div()
+                        a11y_heading("stub-draft-title", 2, title)
                             .text_sm()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .whitespace_nowrap()
-                            .child(title),
+                            .whitespace_nowrap(),
                     )
                     .when(!self.draft_id.is_empty() && !self.draft_enabled, |d| {
                         d.child(badge_pill("已停用", secondary, muted))
                     })
-                    .child(div().flex_1().child(Input::new(&self.note_input).small()))
+                    .child(
+                        div().flex_1().child(
+                            Input::new(&self.note_input)
+                                .small()
+                                .aria_label("规则备注")
+                                .accessibility_id("input-stub-note"),
+                        ),
+                    )
                     .when_some(draft_index, |el, idx| {
                         let id_up = self.draft_id.clone();
                         let id_dn = self.draft_id.clone();
@@ -1664,6 +1803,7 @@ impl StubRulesView {
                                         "上移优先级"
                                     })
                                     .label("↑")
+                                    .accessibility_label("上移规则优先级")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if idx > 0 {
                                             this.move_rule_to(&id_up, idx - 1, cx);
@@ -1681,6 +1821,7 @@ impl StubRulesView {
                                         "下移优先级"
                                     })
                                     .label("↓")
+                                    .accessibility_label("下移规则优先级")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.move_rule_to(&id_dn, idx + 1, cx);
                                     })),
@@ -1751,12 +1892,17 @@ impl StubRulesView {
                     .when(shadowed, |el| {
                         el.child(
                             div()
+                                .id("stub-shadowed-warn")
+                                .role(Role::Alert)
                                 .p(px(10.))
                                 .rounded(px(6.))
                                 .bg(warning.opacity(0.18))
                                 .text_xs()
                                 .text_color(warning)
-                                .child("配置文件中有相同地址的规则，它总是先决定响应，此规则（含 Header / 正文修改）会被整条跳过。如只需修改 Header / 正文，请把响应来源改为「原始服务」。"),
+                                .child(a11y_text(
+                                    "stub-shadowed-warn-text",
+                                    "配置文件中有相同地址的规则，它总是先决定响应，此规则（含 Header / 正文修改）会被整条跳过。如只需修改 Header / 正文，请把响应来源改为「原始服务」。",
+                                )),
                         )
                     })
                     .child(
@@ -1771,10 +1917,9 @@ impl StubRulesView {
                                     .items_center()
                                     .justify_between()
                                     .child(
-                                        div()
+                                        a11y_heading("stub-match-heading", 3, "匹配请求")
                                             .text_sm()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .child("匹配请求"),
+                                            .font_weight(gpui::FontWeight::SEMIBOLD),
                                     )
                                     .child(
                                         div()
@@ -1784,6 +1929,8 @@ impl StubRulesView {
                                                 Button::new("match-exact")
                                                     .xsmall()
                                                     .label("URL")
+                                                    .toggled(self.draft_match_type == StubMatchType::Exact)
+                                                    .accessibility_label("按 URL 精确匹配")
                                                     .when(
                                                         self.draft_match_type == StubMatchType::Exact,
                                                         |b| b.primary(),
@@ -1804,6 +1951,8 @@ impl StubRulesView {
                                                 Button::new("match-regex")
                                                     .xsmall()
                                                     .label("正则")
+                                                    .toggled(self.draft_match_type == StubMatchType::Regex)
+                                                    .accessibility_label("按正则表达式匹配")
                                                     .when(
                                                         self.draft_match_type == StubMatchType::Regex,
                                                         |b| b.primary(),
@@ -1837,15 +1986,40 @@ impl StubRulesView {
                                     .flex()
                                     .flex_col()
                                     .gap(px(4.))
-                                    .child(Input::new(&self.url_input).small())
+                                    .child(
+                                        Input::new(&self.url_input)
+                                            .small()
+                                            .aria_label("匹配 URL")
+                                            .accessibility_id("input-stub-url"),
+                                    )
                                     .child(match url_validation {
-                                        Some(Err(err)) => div().text_xs().text_color(danger).child(err),
-                                        Some(Ok(parsed)) => div().text_xs().text_color(muted).child(if parsed.ignored_query {
-                                            "匹配该域名和路径的所有请求方法；query 和 # 部分不参与匹配，已忽略。"
-                                        } else {
-                                            "匹配该域名和路径的所有请求方法，忽略 query。"
-                                        }),
-                                        None => div().text_xs().text_color(muted).child("填写完整 https:// 地址，匹配域名与路径（忽略 query）。"),
+                                        Some(Err(err)) => div()
+                                            .id("stub-url-err")
+                                            .role(Role::Alert)
+                                            .text_xs()
+                                            .text_color(danger)
+                                            .child(a11y_text("stub-url-err-text", err))
+                                            .into_any_element(),
+                                        Some(Ok(parsed)) => div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(a11y_text(
+                                                "stub-url-hint",
+                                                if parsed.ignored_query {
+                                                    "匹配该域名和路径的所有请求方法；query 和 # 部分不参与匹配，已忽略。"
+                                                } else {
+                                                    "匹配该域名和路径的所有请求方法，忽略 query。"
+                                                },
+                                            ))
+                                            .into_any_element(),
+                                        None => div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(a11y_text(
+                                                "stub-url-hint",
+                                                "填写完整 https:// 地址，匹配域名与路径（忽略 query）。",
+                                            ))
+                                            .into_any_element(),
                                     })
                                     .into_any_element()
                             } else {
@@ -1853,8 +2027,16 @@ impl StubRulesView {
                                     .flex()
                                     .flex_col()
                                     .gap(px(4.))
-                                    .child(Input::new(&self.regex_input).small())
-                                    .child(div().text_xs().text_color(muted).child("匹配完整 HTTPS URL（含 query，默认 :443 省略），Rust 正则语法，可用 (?i) 忽略大小写。"))
+                                    .child(
+                                        Input::new(&self.regex_input)
+                                            .small()
+                                            .aria_label("匹配 URL 正则表达式")
+                                            .accessibility_id("input-stub-regex"),
+                                    )
+                                    .child(div().text_xs().text_color(muted).child(a11y_text(
+                                        "stub-regex-hint",
+                                        "匹配完整 HTTPS URL（含 query，默认 :443 省略），Rust 正则语法，可用 (?i) 忽略大小写。",
+                                    )))
                                     .into_any_element()
                             }),
                     )
@@ -1870,10 +2052,9 @@ impl StubRulesView {
                                     .items_center()
                                     .justify_between()
                                     .child(
-                                        div()
+                                        a11y_heading("stub-resp-heading", 3, "响应来源")
                                             .text_sm()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .child("响应来源"),
+                                            .font_weight(gpui::FontWeight::SEMIBOLD),
                                     )
                                     .child(
                                         div()
@@ -1888,6 +2069,7 @@ impl StubRulesView {
                                                 Button::new(id)
                                                     .xsmall()
                                                     .label(mode.label())
+                                                    .toggled(active)
                                                     .when(active, |b| b.primary())
                                                     .when(!active, |b| b.outline())
                                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1898,7 +2080,12 @@ impl StubRulesView {
                                             })),
                                     ),
                             )
-                            .child(div().text_xs().text_color(muted).child(self.draft_mode.hint()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(a11y_text("stub-mode-hint", self.draft_mode.hint())),
+                            )
                             .when(self.draft_mode == StubMode::Response, |el| {
                                 el.child(
                                     div()
@@ -1911,12 +2098,21 @@ impl StubRulesView {
                                                 .items_center()
                                                 .gap(px(6.))
                                                 .child(div().text_xs().text_color(muted).child("状态码"))
-                                                .child(div().w(px(76.)).child(Input::new(&self.status_input).small()))
+                                                .child(
+                                                    div().w(px(76.)).child(
+                                                        Input::new(&self.status_input)
+                                                            .small()
+                                                            .aria_label("静态响应状态码")
+                                                            .accessibility_id("input-stub-status"),
+                                                    ),
+                                                )
                                                 .children(STATUS_PRESETS.iter().map(|&code| {
                                                     let is_cur = current_status == code;
                                                     Button::new(SharedString::from(format!("st-pre-{code}")))
                                                         .xsmall()
                                                         .label(code.to_string())
+                                                        .toggled(is_cur)
+                                                        .accessibility_label(format!("状态码 {code}"))
                                                         .when(is_cur, |b| b.primary())
                                                         .when(!is_cur, |b| b.outline())
                                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1937,9 +2133,12 @@ impl StubRulesView {
                                                     div()
                                                         .text_xs()
                                                         .text_color(muted)
-                                                        .child(format!(
-                                                            "响应正文 · {}（最大 1 MiB）",
-                                                            format_bytes(body_bytes as u64)
+                                                        .child(a11y_text(
+                                                            "stub-body-size",
+                                                            format!(
+                                                                "响应正文 · {}（最大 1 MiB）",
+                                                                format_bytes(body_bytes as u64)
+                                                            ),
                                                         )),
                                                 )
                                                 .child(
@@ -1974,23 +2173,28 @@ impl StubRulesView {
                                                 .child(
                                                     Editor::new(&self.body_editor)
                                                         .h(rpx(170.))
-                                                        .text_size(mono_text_size(cx)),
+                                                        .text_size(mono_text_size(cx))
+                                                        .aria_label("静态响应正文"),
                                                 ),
                                         ),
                                 )
                             })
                             .when(self.draft_mode == StubMode::Upstream, |el| {
-                                el.child(Input::new(&self.upstream_input).small())
+                                el.child(
+                                    Input::new(&self.upstream_input)
+                                        .small()
+                                        .aria_label("替代上游地址")
+                                        .accessibility_id("input-stub-upstream"),
+                                )
                             }),
                     )
                     .child(self.render_body_editor(cx))
                     .child(self.render_header_editor("请求头", true, cx))
                     .child(self.render_header_editor("响应头", false, cx))
-                    .child(
-                        div().text_xs().text_color(muted).child(
-                            "增加：追加同名值；覆盖：替换全部同名值；删除：移除全部同名值。Host、Content-Length 等传输层 Header 不可修改。",
-                        ),
-                    ),
+                    .child(div().text_xs().text_color(muted).child(a11y_text(
+                        "stub-headers-help",
+                        "增加：追加同名值；覆盖：替换全部同名值；删除：移除全部同名值。Host、Content-Length 等传输层 Header 不可修改。",
+                    ))),
             )
             .child(
                 // Footer bar
@@ -2004,19 +2208,24 @@ impl StubRulesView {
                     .justify_between()
                     .child(
                         div()
+                            .id("stub-dirty-status")
+                            .role(Role::Status)
                             .text_xs()
                             .text_color(if dirty || self.draft_id.is_empty() {
                                 warning
                             } else {
                                 muted
                             })
-                            .child(if self.draft_id.is_empty() {
-                                "● 未保存的新规则"
-                            } else if dirty {
-                                "● 有未保存的修改"
-                            } else {
-                                "已保存"
-                            }),
+                            .child(a11y_text(
+                                "stub-dirty-text",
+                                if self.draft_id.is_empty() {
+                                    "● 未保存的新规则"
+                                } else if dirty {
+                                    "● 有未保存的修改"
+                                } else {
+                                    "已保存"
+                                },
+                            )),
                     )
                     .child(
                         div()
@@ -2114,51 +2323,194 @@ impl StubRulesView {
     fn render_body_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
-        div().flex().flex_col().gap(px(8.)).p(px(10.)).rounded(px(6.)).border_1().border_color(border)
-            .child(div().flex().items_center().justify_between()
-                .child(div().text_sm().child("响应正文修改"))
-                .child(Button::new("body-edit-add").xsmall().outline().label("+ 添加操作")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let row = this.make_body_row(&BodyEdit { enabled: true, op: BodyOperation::InsertAfter, all: false, find: "<head>".into(), value: String::new() }, window, cx);
-                        this.body_edits.push(row);
+        div()
+            .id("stub-body-edits")
+            .role(Role::Region)
+            .aria_label("响应正文修改")
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(10.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(a11y_heading("stub-body-edits-heading", 3, "响应正文修改").text_sm())
+                    .child(
+                        Button::new("body-edit-add")
+                            .xsmall()
+                            .outline()
+                            .label("+ 添加操作")
+                            .accessibility_label("添加响应正文修改操作")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let row = this.make_body_row(
+                                    &BodyEdit {
+                                        enabled: true,
+                                        op: BodyOperation::InsertAfter,
+                                        all: false,
+                                        find: "<head>".into(),
+                                        value: String::new(),
+                                    },
+                                    window,
+                                    cx,
+                                );
+                                this.body_edits.push(row);
 
-                        cx.notify();
-                    }))))
-            .child(div().text_xs().text_color(muted).child("按顺序处理 UTF-8 文本；查找为区分大小写的字面文本，默认只修改第一处。插入会保留锚点。"))
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(div().text_xs().text_color(muted).child(a11y_text(
+                "stub-body-edits-hint",
+                "按顺序处理 UTF-8 文本；查找为区分大小写的字面文本，默认只修改第一处。插入会保留锚点。",
+            )))
             .children(self.body_edits.iter().enumerate().map(|(idx, row)| {
-                let anchored = matches!(row.op, BodyOperation::Replace | BodyOperation::InsertBefore | BodyOperation::InsertAfter);
-                div().flex().flex_col().gap(px(6.)).p(px(8.)).border_1().border_color(border).rounded(px(4.))
+                let anchored = matches!(
+                    row.op,
+                    BodyOperation::Replace | BodyOperation::InsertBefore | BodyOperation::InsertAfter
+                );
+                let num = idx + 1;
+                div()
+                    .id(SharedString::from(format!("body-edit-row-{idx}")))
+                    .role(Role::Group)
+                    .aria_label(format!("响应正文操作 {num}"))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .p(px(8.))
+                    .border_1()
+                    .border_color(border)
+                    .rounded(px(4.))
                     .when(!row.enabled, |d| d.opacity(0.55))
-                    .child(div().flex().flex_wrap().items_center().gap(px(4.))
-                        .child(Switch::new(SharedString::from(format!("body-enabled-{idx}"))).xsmall().checked(row.enabled)
-                            .on_change(cx.listener(move |this, checked, _, cx| {
-                                this.body_edits[idx].enabled = *checked; cx.notify();
-                            })))
-                        .children([
-                            (BodyOperation::Replace, "替换"), (BodyOperation::InsertBefore, "之前插入"),
-                            (BodyOperation::InsertAfter, "之后插入"), (BodyOperation::Prepend, "首部追加"), (BodyOperation::Append, "尾部追加"),
-                        ].into_iter().map(|(op, label)| Button::new(SharedString::from(format!("body-op-{idx}-{op:?}")))
-                            .xsmall().label(label).when(row.op == op, |b| b.primary()).when(row.op != op, |b| b.outline())
-                            .on_click(cx.listener(move |this, _, _, cx| { this.body_edits[idx].op = op; cx.notify(); }))))
-                        .child(Button::new(SharedString::from(format!("body-up-{idx}"))).xsmall().outline().label("↑").disabled(idx == 0)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if idx > 0 { this.body_edits.swap(idx, idx - 1); cx.notify(); }
-                            })))
-                        .child(Button::new(SharedString::from(format!("body-down-{idx}"))).xsmall().outline().label("↓").disabled(idx + 1 == self.body_edits.len())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if idx + 1 < this.body_edits.len() { this.body_edits.swap(idx, idx + 1); cx.notify(); }
-                            })))
-                        .child(Button::new(SharedString::from(format!("body-delete-{idx}"))).xsmall().ghost().danger().label("×")
-                            .on_click(cx.listener(move |this, _, _, cx| { this.body_edits.remove(idx); cx.notify(); }))))
-                    .when(anchored, |d| d
-                        .child(div().flex().items_center().gap(px(8.)).child(div().text_xs().child("查找文本 / 锚点"))
-                            .child(Switch::new(SharedString::from(format!("body-all-{idx}"))).xsmall().label("所有匹配").checked(row.all)
-                                .on_change(cx.listener(move |this, checked, _, cx| { this.body_edits[idx].all = *checked; cx.notify(); }))))
-                        .child(Editor::new(&row.find).h(rpx(55.)).text_size(mono_text_size(cx))))
-                    .child(div().text_xs().child(if row.op == BodyOperation::Replace { "替换内容（留空即删除）" } else { "插入内容" }))
-                    .child(Editor::new(&row.value).h(rpx(130.)).text_size(mono_text_size(cx)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                Switch::new(SharedString::from(format!("body-enabled-{idx}")))
+                                    .xsmall()
+                                    .checked(row.enabled)
+                                    .accessibility_label(format!("启用第 {num} 条正文修改操作"))
+                                    .on_change(cx.listener(move |this, checked, _, cx| {
+                                        this.body_edits[idx].enabled = *checked;
+                                        cx.notify();
+                                    })),
+                            )
+                            .children(
+                                [
+                                    (BodyOperation::Replace, "替换"),
+                                    (BodyOperation::InsertBefore, "之前插入"),
+                                    (BodyOperation::InsertAfter, "之后插入"),
+                                    (BodyOperation::Prepend, "首部追加"),
+                                    (BodyOperation::Append, "尾部追加"),
+                                ]
+                                .into_iter()
+                                .map(|(op, label)| {
+                                    Button::new(SharedString::from(format!("body-op-{idx}-{op:?}")))
+                                        .xsmall()
+                                        .label(label)
+                                        .toggled(row.op == op)
+                                        .accessibility_label(format!("第 {num} 条正文操作方式：{label}"))
+                                        .when(row.op == op, |b| b.primary())
+                                        .when(row.op != op, |b| b.outline())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.body_edits[idx].op = op;
+                                            cx.notify();
+                                        }))
+                                }),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("body-up-{idx}")))
+                                    .xsmall()
+                                    .outline()
+                                    .label("↑")
+                                    .accessibility_label(format!("上移第 {num} 条正文操作"))
+                                    .disabled(idx == 0)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if idx > 0 {
+                                            this.body_edits.swap(idx, idx - 1);
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("body-down-{idx}")))
+                                    .xsmall()
+                                    .outline()
+                                    .label("↓")
+                                    .accessibility_label(format!("下移第 {num} 条正文操作"))
+                                    .disabled(idx + 1 == self.body_edits.len())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if idx + 1 < this.body_edits.len() {
+                                            this.body_edits.swap(idx, idx + 1);
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("body-delete-{idx}")))
+                                    .xsmall()
+                                    .ghost()
+                                    .danger()
+                                    .label("×")
+                                    .accessibility_label(format!("删除第 {num} 条正文操作"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.body_edits.remove(idx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .when(anchored, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(div().text_xs().child("查找文本 / 锚点"))
+                                .child(
+                                    Switch::new(SharedString::from(format!("body-all-{idx}")))
+                                        .xsmall()
+                                        .label("所有匹配")
+                                        .checked(row.all)
+                                        .accessibility_label(format!("第 {num} 条正文操作匹配所有出现"))
+                                        .on_change(cx.listener(move |this, checked, _, cx| {
+                                            this.body_edits[idx].all = *checked;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            Editor::new(&row.find)
+                                .h(rpx(55.))
+                                .text_size(mono_text_size(cx))
+                                .aria_label(format!("第 {num} 条正文操作查找文本")),
+                        )
+                    })
+                    .child(div().text_xs().child(if row.op == BodyOperation::Replace {
+                        "替换内容（留空即删除）"
+                    } else {
+                        "插入内容"
+                    }))
+                    .child(
+                        Editor::new(&row.value)
+                            .h(rpx(130.))
+                            .text_size(mono_text_size(cx))
+                            .aria_label(format!(
+                                "第 {num} 条正文操作{}",
+                                if row.op == BodyOperation::Replace { "替换内容" } else { "插入内容" }
+                            )),
+                    )
             }))
-            .child(div().text_xs().text_color(muted).child("支持 gzip / deflate / br / zstd；最多缓冲 4 MiB、10 秒。二进制、SSE、分段响应或超限时保留原文。脚本需符合页面 CSP；保存后请完整刷新页面。"))
+            .child(div().text_xs().text_color(muted).child(a11y_text(
+                "stub-body-edits-note",
+                "支持 gzip / deflate / br / zstd；最多缓冲 4 MiB、10 秒。二进制、SSE、分段响应或超限时保留原文。脚本需符合页面 CSP；保存后请完整刷新页面。",
+            )))
     }
 
     fn render_header_editor(&self, title: &str, is_req: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2170,6 +2522,9 @@ impl StubRulesView {
         let prefix = if is_req { "req" } else { "res" };
 
         div()
+            .id(SharedString::from(format!("stub-hdr-sec-{prefix}")))
+            .role(Role::Region)
+            .aria_label(title.to_owned())
             .flex()
             .flex_col()
             .gap(px(6.))
@@ -2188,18 +2543,15 @@ impl StubRulesView {
                             .items_center()
                             .gap(px(6.))
                             .child(
-                                div()
+                                a11y_heading(format!("stub-hdr-heading-{prefix}"), 3, title.to_owned())
                                     .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(title.to_owned()),
+                                    .font_weight(gpui::FontWeight::SEMIBOLD),
                             )
                             .when(!rows.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child(format!("{enabled_cnt}/{}", rows.len())),
-                                )
+                                d.child(div().text_xs().text_color(muted).child(a11y_text(
+                                    SharedString::from(format!("stub-hdr-cnt-{prefix}")),
+                                    format!("{enabled_cnt}/{}", rows.len()),
+                                )))
                             }),
                     )
                     .child(
@@ -2207,6 +2559,7 @@ impl StubRulesView {
                             .xsmall()
                             .outline()
                             .label("+ 添加")
+                            .accessibility_label(format!("添加{title}修改"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let row = this.make_header_row(
                                     &HeaderEdit {
@@ -2231,7 +2584,11 @@ impl StubRulesView {
             )
             .children(rows.iter().enumerate().map(|(idx, row)| {
                 let is_remove = row.op == HeaderOp::Remove;
+                let num = idx + 1;
                 div()
+                    .id(SharedString::from(format!("hdr-row-{prefix}-{idx}")))
+                    .role(Role::Group)
+                    .aria_label(format!("第 {num} 条{title}修改"))
                     .flex()
                     .items_center()
                     .gap(px(4.))
@@ -2240,6 +2597,7 @@ impl StubRulesView {
                         Switch::new(SharedString::from(format!("hdr-en-{prefix}-{idx}")))
                             .xsmall()
                             .checked(row.enabled)
+                            .accessibility_label(format!("启用第 {num} 条{title}修改"))
                             .on_change(cx.listener(move |this, checked, _, cx| {
                                 let list = if is_req {
                                     &mut this.req_headers
@@ -2259,6 +2617,8 @@ impl StubRulesView {
                             Button::new(SharedString::from(format!("hdr-op-{prefix}-{idx}-{:?}", op)))
                                 .xsmall()
                                 .label(op.label())
+                                .toggled(active)
+                                .accessibility_label(format!("第 {num} 条{title}操作：{}", op.label()))
                                 .when(active, |b| b.primary())
                                 .when(!active, |b| b.outline())
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -2275,20 +2635,35 @@ impl StubRulesView {
                                 }))
                         }),
                     ))
-                    .child(div().w(rpx(140.)).flex_none().child(Input::new(&row.name).xsmall()))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&row.value).xsmall().disabled(is_remove)),
+                        div().w(rpx(140.)).flex_none().child(
+                            Input::new(&row.name)
+                                .xsmall()
+                                .aria_label(format!("第 {num} 条{title}名称")),
+                        ),
                     )
-                    .child(div().w(rpx(110.)).flex_none().child(Input::new(&row.note).xsmall()))
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&row.value)
+                                .xsmall()
+                                .disabled(is_remove)
+                                .aria_label(format!("第 {num} 条{title}值")),
+                        ),
+                    )
+                    .child(
+                        div().w(rpx(110.)).flex_none().child(
+                            Input::new(&row.note)
+                                .xsmall()
+                                .aria_label(format!("第 {num} 条{title}备注")),
+                        ),
+                    )
                     .child(
                         Button::new(SharedString::from(format!("hdr-rm-{prefix}-{idx}")))
                             .xsmall()
                             .ghost()
                             .danger()
                             .label("×")
+                            .accessibility_label(format!("删除第 {num} 条{title}修改"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let list = if is_req {
                                     &mut this.req_headers

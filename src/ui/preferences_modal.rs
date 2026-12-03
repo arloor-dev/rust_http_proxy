@@ -1,6 +1,7 @@
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Render, SharedString, Styled as _, Window, div, prelude::FluentBuilder as _, px, rems,
+    ParentElement as _, Render, Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window,
+    div, prelude::FluentBuilder as _, px, rems,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::Disableable as _;
@@ -13,8 +14,8 @@ use crate::native_os;
 use crate::profiles::{self, AppConfig, FontArea, FontScales};
 use crate::shell;
 use crate::system_proxy;
-use crate::ui::pref_switch_row;
 use crate::ui::scaled::{modal_max_size, rpx};
+use crate::ui::{a11y_heading, a11y_text, pref_switch_row};
 use crate::updater::{self, UpdateStatus};
 use crate::version;
 
@@ -128,7 +129,7 @@ impl PreferencesView {
         self.save(cx);
     }
 
-    fn render_version_section(&self, border: gpui::Hsla, muted: gpui::Hsla, cx: &Context<Self>) -> gpui::Div {
+    fn render_version_section(&self, border: gpui::Hsla, muted: gpui::Hsla, cx: &Context<Self>) -> Stateful<gpui::Div> {
         let theme = cx.theme();
         let primary = theme.primary;
         let success = theme.success;
@@ -147,14 +148,23 @@ impl PreferencesView {
 
         let status_block = match &status {
             UpdateStatus::Idle => div()
+                .id("pref-update-status")
+                .role(Role::Status)
                 .text_xs()
                 .text_color(muted)
-                .child("点击「检查更新」获取 GitHub 最新正式版本"),
-            UpdateStatus::Checking => div().text_xs().text_color(primary).child("正在检查最新版本…"),
+                .child(a11y_text("pref-update-status-text", "点击「检查更新」获取 GitHub 最新正式版本")),
+            UpdateStatus::Checking => div()
+                .id("pref-update-status")
+                .role(Role::Status)
+                .text_xs()
+                .text_color(primary)
+                .child(a11y_text("pref-update-status-text", "正在检查最新版本…")),
             UpdateStatus::UpToDate { checked_at } => div()
+                .id("pref-update-status")
+                .role(Role::Status)
                 .text_xs()
                 .text_color(success)
-                .child(format!("✓ 当前已是最新版本（检查时间 {checked_at}）")),
+                .child(a11y_text("pref-update-status-text", format!("✓ 当前已是最新版本（检查时间 {checked_at}）"))),
             UpdateStatus::Available(rel) => {
                 let rel_for_install = rel.clone();
                 let preview = summarize_release_notes(&rel.body);
@@ -166,6 +176,8 @@ impl PreferencesView {
                     .unwrap_or_default();
                 let has_asset = rel.asset.is_some();
                 div()
+                    .id("pref-update-status")
+                    .role(Role::Status)
                     .p(px(10.))
                     .rounded(px(6.))
                     .bg(primary.opacity(0.08))
@@ -185,7 +197,10 @@ impl PreferencesView {
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(primary)
-                                    .child(format!("发现新版本 v{}{size_hint}", rel.version)),
+                                    .child(a11y_text(
+                                        "pref-update-status-text",
+                                        format!("发现新版本 v{}{size_hint}", rel.version),
+                                    )),
                             )
                             .child(
                                 Button::new("pref-update-install")
@@ -202,7 +217,14 @@ impl PreferencesView {
                                     })),
                             ),
                     )
-                    .when(!preview.is_empty(), |el| el.child(div().text_xs().text_color(muted).child(preview)))
+                    .when(!preview.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(a11y_text("pref-update-notes", preview)),
+                        )
+                    })
             }
             UpdateStatus::Downloading {
                 release,
@@ -226,12 +248,25 @@ impl PreferencesView {
                     _ => (format!("正在下载 v{}：{}…", release.version, format_bytes(*downloaded)), 0.0),
                 };
                 div()
+                    .id("pref-update-status")
+                    .role(Role::Status)
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(div().text_xs().text_color(primary).child(pct_label))
                     .child(
                         div()
+                            .text_xs()
+                            .text_color(primary)
+                            .child(a11y_text("pref-update-status-text", pct_label)),
+                    )
+                    .child(
+                        div()
+                            .id("pref-update-progress")
+                            .role(Role::ProgressIndicator)
+                            .aria_label("更新下载进度")
+                            .aria_min_numeric_value(0.0)
+                            .aria_max_numeric_value(100.0)
+                            .aria_numeric_value((ratio * 100.0) as f64)
                             .h(px(6.))
                             .w_full()
                             .rounded(px(3.))
@@ -241,9 +276,11 @@ impl PreferencesView {
                     )
             }
             UpdateStatus::Installing { version: ver } => div()
+                .id("pref-update-status")
+                .role(Role::Status)
                 .text_xs()
                 .text_color(primary)
-                .child(format!("正在安装 v{ver} 并重启应用…")),
+                .child(a11y_text("pref-update-status-text", format!("正在安装 v{ver} 并重启应用…"))),
             UpdateStatus::ManualReady {
                 version: ver,
                 downloaded_path,
@@ -251,6 +288,8 @@ impl PreferencesView {
             } => {
                 let open_dir = downloaded_path.parent().unwrap_or(downloaded_path).to_path_buf();
                 div()
+                    .id("pref-update-status")
+                    .role(Role::Status)
                     .p(px(8.))
                     .rounded(px(6.))
                     .bg(success.opacity(0.10))
@@ -264,9 +303,14 @@ impl PreferencesView {
                             .text_xs()
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(success)
-                            .child(format!("v{ver} 安装包已校验并保存")),
+                            .child(a11y_text("pref-update-status-text", format!("v{ver} 安装包已校验并保存"))),
                     )
-                    .child(div().text_xs().text_color(muted).child(message.clone()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(a11y_text("pref-update-manual-msg", message.clone())),
+                    )
                     .child(
                         div().flex().items_center().gap(px(6.)).child(
                             Button::new("pref-update-open-dir")
@@ -283,15 +327,17 @@ impl PreferencesView {
                     )
             }
             UpdateStatus::Error { message } => div()
+                .id("pref-update-status")
+                .role(Role::Alert)
                 .p(px(8.))
                 .rounded(px(6.))
                 .bg(danger.opacity(0.10))
                 .text_xs()
                 .text_color(danger)
-                .child(message.clone()),
+                .child(a11y_text("pref-update-status-text", message.clone())),
         };
 
-        pref_section("版本与更新", border)
+        pref_section("pref-sec-version", "版本与更新", border)
             .child(
                 div()
                     .flex()
@@ -305,17 +351,13 @@ impl PreferencesView {
                             .flex()
                             .flex_col()
                             .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(format!("MITM Desktop {}", version::display_tag())),
-                            )
-                            .child(div().text_xs().text_color(muted).child(format!(
-                                "commit {} · {} · {}",
-                                version::GIT_SHA,
-                                version::BUILD_TIME,
-                                version::TARGET
+                            .child(div().text_xs().font_weight(gpui::FontWeight::SEMIBOLD).child(a11y_text(
+                                "pref-version-tag",
+                                format!("MITM Desktop {}", version::display_tag()),
+                            )))
+                            .child(div().text_xs().text_color(muted).child(a11y_text(
+                                "pref-version-meta",
+                                format!("commit {} · {} · {}", version::GIT_SHA, version::BUILD_TIME, version::TARGET),
                             ))),
                     )
                     .child(
@@ -340,6 +382,7 @@ impl PreferencesView {
                                     .xsmall()
                                     .ghost()
                                     .label("Release")
+                                    .accessibility_label("在浏览器打开 GitHub Releases 页面")
                                     .tooltip("在浏览器打开 GitHub Releases 页面")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Err(err) = updater::open_url_in_browser(&release_url) {
@@ -364,10 +407,11 @@ impl PreferencesView {
             .child(status_block)
     }
 
-    fn render_font_scale_row(&self, area: FontArea, muted: gpui::Hsla, cx: &Context<Self>) -> gpui::Div {
+    fn render_font_scale_row(&self, area: FontArea, muted: gpui::Hsla, cx: &Context<Self>) -> Stateful<gpui::Div> {
         let (title, hint) = font_area_text(area);
         let percent = self.config.font_scales.get(area);
         div()
+            .id(SharedString::from(format!("pref-font-{area:?}-row")))
             .flex()
             .items_center()
             .justify_between()
@@ -379,8 +423,13 @@ impl PreferencesView {
                     .flex()
                     .flex_col()
                     .gap(px(1.))
-                    .child(div().text_xs().font_weight(gpui::FontWeight::MEDIUM).child(title))
-                    .child(div().text_xs().text_color(muted).child(hint)),
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child(a11y_text("title", title)),
+                    )
+                    .child(div().text_xs().text_color(muted).child(a11y_text("hint", hint))),
             )
             .child(
                 div()
@@ -393,6 +442,7 @@ impl PreferencesView {
                             .xsmall()
                             .outline()
                             .label("A−")
+                            .accessibility_label(format!("减小{title}字号"))
                             .disabled(percent <= FontScales::MIN)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.set_font_scale(area, percent.saturating_sub(FontScales::STEP), cx);
@@ -404,13 +454,14 @@ impl PreferencesView {
                             .text_center()
                             .text_xs()
                             .font_weight(gpui::FontWeight::MEDIUM)
-                            .child(format!("{percent}%")),
+                            .child(a11y_text("pct", format!("{percent}%"))),
                     )
                     .child(
                         Button::new(SharedString::from(format!("pref-font-{area:?}-inc")))
                             .xsmall()
                             .outline()
                             .label("A+")
+                            .accessibility_label(format!("增大{title}字号"))
                             .disabled(percent >= FontScales::MAX)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.set_font_scale(area, percent.saturating_add(FontScales::STEP), cx);
@@ -473,6 +524,8 @@ impl Render for PreferencesView {
 
         div()
             .id("preferences-modal")
+            .role(Role::Dialog)
+            .aria_label("设置")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|_, ev: &KeyDownEvent, _, cx| {
                 if ev.keystroke.key == "escape" {
@@ -501,35 +554,44 @@ impl Render for PreferencesView {
                     .py(px(12.))
                     .border_b_1()
                     .border_color(border)
-                    .child(div().text_base().font_weight(gpui::FontWeight::SEMIBOLD).child("设置"))
+                    .child(
+                        a11y_heading("prefs-title", 1, "设置")
+                            .text_base()
+                            .font_weight(gpui::FontWeight::SEMIBOLD),
+                    )
                     .child(
                         Button::new("prefs-close")
                             .ghost()
                             .small()
                             .label("×")
+                            .accessibility_label("关闭设置")
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(PreferencesEvent::Close))),
                     ),
             )
             .when_some(self.error.clone(), |el, err| {
                 el.child(
                     div()
+                        .id("prefs-error")
+                        .role(Role::Alert)
                         .px(px(16.))
                         .py(px(8.))
                         .bg(theme.danger.opacity(0.15))
                         .text_color(theme.danger)
                         .text_sm()
-                        .child(err),
+                        .child(a11y_text("prefs-error-text", err)),
                 )
             })
             .when_some(self.notice.clone(), |el, msg| {
                 el.child(
                     div()
+                        .id("prefs-notice")
+                        .role(Role::Status)
                         .px(px(16.))
                         .py(px(8.))
                         .bg(theme.success.opacity(0.15))
                         .text_color(theme.success)
                         .text_sm()
-                        .child(msg),
+                        .child(a11y_text("prefs-notice-text", msg)),
                 )
             })
             .child(
@@ -542,7 +604,7 @@ impl Render for PreferencesView {
                     .flex()
                     .flex_col()
                     .gap(px(14.))
-                    .child(pref_section("系统代理", border).child(pref_switch_row(
+                    .child(pref_section("pref-sec-sys-proxy", "系统代理", border).child(pref_switch_row(
                         "pref-sys-proxy",
                         "接管操作系统 HTTP/HTTPS 代理",
                         sys_proxy_hint,
@@ -550,7 +612,7 @@ impl Render for PreferencesView {
                         muted,
                         cx.listener(|this, checked, _, cx| this.set_system_proxy(*checked, cx)),
                     )))
-                    .child(pref_section("启动与常驻", border).child(pref_switch_row(
+                    .child(pref_section("pref-sec-autostart", "启动与常驻", border).child(pref_switch_row(
                         "pref-login-autostart",
                         format!("登录系统时自动启动（静默驻留{tray_word}）"),
                         if cfg!(target_os = "windows") {
@@ -562,7 +624,7 @@ impl Render for PreferencesView {
                         muted,
                         cx.listener(|this, checked, _, cx| this.set_login_autostart(*checked, cx)),
                     )))
-                    .child(pref_section("凭据", border).child(pref_switch_row(
+                    .child(pref_section("pref-sec-credentials", "凭据", border).child(pref_switch_row(
                         "pref-use-keychain",
                         keychain_label,
                         keychain_hint,
@@ -574,7 +636,7 @@ impl Render for PreferencesView {
                         }),
                     )))
                     .child(
-                        pref_section("字体大小", border)
+                        pref_section("pref-sec-font", "字体大小", border)
                             .children(
                                 FontArea::ALL
                                     .into_iter()
@@ -586,10 +648,13 @@ impl Render for PreferencesView {
                                     .items_center()
                                     .justify_between()
                                     .gap(px(12.))
-                                    .child(div().flex_1().min_w_0().text_xs().text_color(muted).child(format!(
-                                        "按区域独立缩放，100% 时正文为 16px，范围 {}%–{}%，修改后立即生效",
-                                        FontScales::MIN,
-                                        FontScales::MAX
+                                    .child(div().flex_1().min_w_0().text_xs().text_color(muted).child(a11y_text(
+                                        "pref-font-hint",
+                                        format!(
+                                            "按区域独立缩放，100% 时正文为 16px，范围 {}%–{}%，修改后立即生效",
+                                            FontScales::MIN,
+                                            FontScales::MAX
+                                        ),
                                     )))
                                     .child(
                                         div().flex_none().child(
@@ -619,8 +684,11 @@ fn summarize_release_notes(body: &str) -> String {
     }
 }
 
-fn pref_section(title: &'static str, border: gpui::Hsla) -> gpui::Div {
+fn pref_section(id: &'static str, title: &'static str, border: gpui::Hsla) -> Stateful<gpui::Div> {
     div()
+        .id(id)
+        .role(Role::Region)
+        .aria_label(title)
         .p(px(12.))
         .rounded(px(6.))
         .border_1()
@@ -628,5 +696,9 @@ fn pref_section(title: &'static str, border: gpui::Hsla) -> gpui::Div {
         .flex()
         .flex_col()
         .gap(px(10.))
-        .child(div().text_xs().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+        .child(
+            a11y_heading(format!("{id}-heading"), 2, title)
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD),
+        )
 }

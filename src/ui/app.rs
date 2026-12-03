@@ -5,10 +5,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    AppContext as _, Context, Entity, FocusHandle, Focusable, ImageSource, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, Pixels, Rems, Render, RenderImage, ScrollEvent, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, UniformListScrollHandle, Window, div, img,
-    prelude::FluentBuilder as _, px, uniform_list,
+    AccessibleAction, AppContext as _, Context, Entity, FocusHandle, Focusable, ImageSource, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ParentElement as _, Pixels, Rems, Render, RenderImage, Role, ScrollEvent, SharedString,
+    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Toggled, UniformListScrollHandle, Window,
+    div, img, prelude::FluentBuilder as _, px, uniform_list,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::Disableable as _;
@@ -23,7 +23,8 @@ use gpui_component::{h_resizable, resizable_panel};
 use crate::client::{MitmClient, StreamSignal};
 use crate::clipboard::copy_text_to_clipboard;
 use crate::format::{
-    export_filename, format_bytes, format_client_addr, format_duration, format_time, parse_positive_int, to_export_text,
+    export_filename, format_bytes, format_capture_state, format_client_addr, format_duration, format_time,
+    parse_positive_int, to_export_text,
 };
 use crate::local_proxy;
 use crate::model::{
@@ -41,7 +42,7 @@ use crate::ui::recent_requests::{RecentRequestsEvent, RecentRequestsView};
 use crate::ui::replay_modal::{ReplayModalEvent, ReplayModalView};
 use crate::ui::scaled::{rpx, scaled};
 use crate::ui::stub_rules::{StubRulesEvent, StubRulesView};
-use crate::ui::{badge_pill, capture_state_badge, method_badge, status_badge, status_colors};
+use crate::ui::{a11y_heading, a11y_text, badge_pill, capture_state_badge, method_badge, status_badge, status_colors};
 use crate::updater::{self, UpdateStatus};
 use crate::url_groups::filter_url_groups;
 use crate::version;
@@ -1660,6 +1661,9 @@ impl Render for MitmDesktopApp {
                     .when_some(self.error.clone(), |el, err| {
                         el.child(
                             div()
+                                .id("app-error-banner")
+                                .role(Role::Alert)
+                                .aria_label("错误提示")
                                 .px(px(12.))
                                 .py(px(6.))
                                 .bg(danger.opacity(0.15))
@@ -1670,12 +1674,13 @@ impl Render for MitmDesktopApp {
                                 .justify_between()
                                 .text_xs()
                                 .text_color(danger)
-                                .child(err)
+                                .child(a11y_text("app-error-text", err))
                                 .child(
                                     Button::new("err-dismiss")
                                         .xsmall()
                                         .ghost()
                                         .label("×")
+                                        .accessibility_label("关闭错误提示")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.error = None;
                                             cx.notify();
@@ -1686,6 +1691,9 @@ impl Render for MitmDesktopApp {
                     .when(ca_missing && !self.ca_warning_dismissed, |el| {
                         el.child(
                             div()
+                                .id("ca-warning-banner")
+                                .role(Role::Alert)
+                                .aria_label("MITM CA 未配置警告")
                                 .px(px(12.))
                                 .py(px(6.))
                                 .bg(warn_bg)
@@ -1697,11 +1705,14 @@ impl Render for MitmDesktopApp {
                                 .gap(px(10.))
                                 .text_xs()
                                 .text_color(warn_fg)
-                                .child(div().flex_1().min_w_0().child(if is_local {
-                                    "⚠ 当前内置代理未配置 MITM CA，无法进行 HTTPS MITM 解密和明文抓取。请前往「连接 → 内置代理」生成并配置 CA 后重启。"
-                                } else {
-                                    "⚠ 当前远程代理未配置 MITM CA，无法进行 HTTPS MITM 解密和明文抓取（仅按普通隧道转发）。请在远程服务端启动参数中添加 --mitm-ca-cert <证书.pem> --mitm-ca-key <私钥.pem> 后重启。"
-                                }))
+                                .child(div().flex_1().min_w_0().child(a11y_text(
+                                    "ca-warning-text",
+                                    if is_local {
+                                        "⚠ 当前内置代理未配置 MITM CA，无法进行 HTTPS MITM 解密和明文抓取。请前往「连接 → 内置代理」生成并配置 CA 后重启。"
+                                    } else {
+                                        "⚠ 当前远程代理未配置 MITM CA，无法进行 HTTPS MITM 解密和明文抓取（仅按普通隧道转发）。请在远程服务端启动参数中添加 --mitm-ca-cert <证书.pem> --mitm-ca-key <私钥.pem> 后重启。"
+                                    },
+                                )))
                                 .child(
                                     div()
                                         .flex()
@@ -1731,18 +1742,26 @@ impl Render for MitmDesktopApp {
                                                     }
                                                 }))
                                         })
-                                        .child(Button::new("ca-warn-dismiss").xsmall().ghost().label("×").on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.ca_warning_dismissed = true;
-                                                cx.notify();
-                                            }),
-                                        )),
+                                        .child(
+                                            Button::new("ca-warn-dismiss")
+                                                .xsmall()
+                                                .ghost()
+                                                .label("×")
+                                                .accessibility_label("关闭 CA 未配置警告")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.ca_warning_dismissed = true;
+                                                    cx.notify();
+                                                })),
+                                        ),
                                 ),
                         )
                     })
                     .when(self.show_tls_errors && tls_error_total > 0, |el| {
                         el.child(
                             div()
+                                .id("tls-errors-panel")
+                                .role(Role::Region)
+                                .aria_label("CA 未信任错误详情")
                                 .px(px(12.))
                                 .py(px(8.))
                                 .bg(warning.opacity(0.12))
@@ -1757,10 +1776,13 @@ impl Render for MitmDesktopApp {
                                         .items_center()
                                         .justify_between()
                                         .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .child("CA 未信任错误 · 按域名 + 客户端 IP 聚合"),
+                                            a11y_heading(
+                                                "tls-err-heading",
+                                                2,
+                                                "CA 未信任错误 · 按域名 + 客户端 IP 聚合",
+                                            )
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD),
                                         )
                                         .child(
                                             div()
@@ -1791,39 +1813,62 @@ impl Render for MitmDesktopApp {
                                                             this.clear_tls_errors(window, cx);
                                                         })),
                                                 )
-                                                .child(Button::new("tls-err-close").xsmall().ghost().label("×").on_click(
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.show_tls_errors = false;
-                                                        cx.notify();
-                                                    }),
-                                                )),
+                                                .child(
+                                                    Button::new("tls-err-close")
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .label("×")
+                                                        .accessibility_label("关闭 CA 未信任错误面板")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.show_tls_errors = false;
+                                                            cx.notify();
+                                                        })),
+                                                ),
                                         ),
                                 )
-                                .children(self.tls_errors.iter().map(|g| {
+                                .child(
                                     div()
+                                        .id("tls-err-list")
+                                        .role(Role::List)
+                                        .aria_label("CA 未信任错误列表")
                                         .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .text_xs()
-                                        .child(format!("{} · {}", g.authority, g.client_ip))
-                                        .child(
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .children(self.tls_errors.iter().enumerate().map(|(i, g)| {
                                             div()
+                                                .id(SharedString::from(format!("tls-err-row-{i}")))
+                                                .role(Role::ListItem)
                                                 .flex()
-                                                .gap(px(10.))
+                                                .items_center()
+                                                .justify_between()
+                                                .text_xs()
+                                                .child(a11y_text("host", format!("{} · {}", g.authority, g.client_ip)))
                                                 .child(
                                                     div()
-                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .child(format!("{} 次", g.count)),
+                                                        .flex()
+                                                        .gap(px(10.))
+                                                        .child(
+                                                            div()
+                                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                .child(a11y_text("cnt", format!("{} 次", g.count))),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_color(muted)
+                                                                .child(a11y_text("time", format_time(g.last_seen_ms))),
+                                                        ),
                                                 )
-                                                .child(div().text_color(muted).child(format_time(g.last_seen_ms))),
-                                        )
-                                })),
+                                        })),
+                                ),
                         )
                     })
                     .when(self.show_body_limit_menu, |el| {
                         let current_limit = self.settings.as_ref().map(|s| s.body_limit_bytes).unwrap_or(1_048_576);
                         el.child(
                             div()
+                                .id("body-limit-menu")
+                                .role(Role::Group)
+                                .aria_label("选择单条 Body 抓取上限")
                                 .px(px(12.))
                                 .py(px(6.))
                                 .bg(secondary.opacity(0.6))
@@ -1832,12 +1877,19 @@ impl Render for MitmDesktopApp {
                                 .flex()
                                 .items_center()
                                 .gap(px(6.))
-                                .child(div().text_xs().text_color(muted).child("选择单条 Body 抓取上限："))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(a11y_text("blim-prompt", "选择单条 Body 抓取上限：")),
+                                )
                                 .children(BODY_LIMITS.iter().map(|&(bytes, label)| {
                                     let active = current_limit == bytes;
                                     Button::new(SharedString::from(format!("blim-{bytes}")))
                                         .xsmall()
                                         .label(label)
+                                        .toggled(active)
+                                        .accessibility_label(format!("单条 Body 抓取上限 {label}"))
                                         .when(active, |b| b.primary())
                                         .when(!active, |b| b.outline())
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1894,14 +1946,19 @@ impl Render for MitmDesktopApp {
                         .absolute()
                         .bottom(px(16.))
                         .right(px(16.))
-                        .px(px(12.))
-                        .py(px(8.))
-                        .rounded(px(6.))
-                        .bg(primary)
-                        .text_color(primary_fg)
-                        .text_xs()
-                        .shadow_md()
-                        .child(msg),
+                        .child(
+                            div()
+                                .id("app-toast")
+                                .role(Role::Status)
+                                .px(px(12.))
+                                .py(px(8.))
+                                .rounded(px(6.))
+                                .bg(primary)
+                                .text_color(primary_fg)
+                                .text_xs()
+                                .shadow_md()
+                                .child(a11y_text("app-toast-text", msg)),
+                        ),
                 )
             })
             .when_some(self.render_active_modal(window, cx), |el, modal_el| el.child(modal_el))
@@ -1937,7 +1994,12 @@ impl MitmDesktopApp {
             })
             .unwrap_or("1 MiB");
 
+        let records_stats = format!("{} 条 · {}", self.records_total, format_bytes(db_bytes));
+
         div()
+            .id("mitm-toolbar")
+            .role(Role::Toolbar)
+            .aria_label("主工具栏")
             .px(px(12.))
             .py(px(8.))
             .border_b_1()
@@ -1960,6 +2022,15 @@ impl MitmDesktopApp {
                             .small()
                             .outline()
                             .label(format!("🔌 {}", self.connection.name))
+                            .accessibility_id("btn-connection")
+                            .accessibility_label(if self.connection.origin.is_empty() {
+                                format!("当前连接：{}，点击管理连接", self.connection.name)
+                            } else {
+                                format!(
+                                    "当前连接：{}（{}），点击管理连接",
+                                    self.connection.name, self.connection.origin
+                                )
+                            })
                             .tooltip(format!("当前连接：{}（点击切换或管理连接）", self.connection.origin))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_connection_modal(window, cx);
@@ -1981,6 +2052,11 @@ impl MitmDesktopApp {
                                     .small()
                                     .checked(capture_enabled)
                                     .disabled(capture_locked || self.settings.is_none())
+                                    .accessibility_label(if capture_locked {
+                                        "明文抓取（参数锁定）"
+                                    } else {
+                                        "明文抓取"
+                                    })
                                     .on_change(cx.listener(|this, checked, window, cx| {
                                         this.patch_settings(
                                             SettingsPatch {
@@ -1999,20 +2075,36 @@ impl MitmDesktopApp {
                             .items_center()
                             .gap(px(4.))
                             .child(div().text_xs().text_color(muted).child("留存"))
-                            .child(div().w(rpx(72.)).child(Input::new(&self.max_records_input).xsmall()))
+                            .child(
+                                div().w(rpx(72.)).child(
+                                    Input::new(&self.max_records_input)
+                                        .xsmall()
+                                        .aria_label("最大留存记录数")
+                                        .accessibility_id("input-max-records"),
+                                ),
+                            )
                             .when(self.max_records_dirty, |d| {
-                                d.child(Button::new("btn-apply-max").xsmall().primary().label("应用").on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.commit_max_records(cx);
-                                    }),
-                                ))
+                                d.child(
+                                    Button::new("btn-apply-max")
+                                        .xsmall()
+                                        .primary()
+                                        .label("应用")
+                                        .accessibility_id("btn-apply-max")
+                                        .accessibility_label("应用最大留存记录数")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.commit_max_records(cx);
+                                        })),
+                                )
                             }),
                     )
                     .child(
                         Button::new("btn-body-limit")
                             .xsmall()
                             .outline()
+                            .aria_expanded(self.show_body_limit_menu)
                             .label(format!("Body 上限: {body_limit_label} ▾"))
+                            .accessibility_id("btn-body-limit")
+                            .accessibility_label(format!("单条 Body 抓取上限：{body_limit_label}"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_body_limit_menu = !this.show_body_limit_menu;
                                 cx.notify();
@@ -2023,6 +2115,7 @@ impl MitmDesktopApp {
                             .small()
                             .outline()
                             .label("最近请求")
+                            .accessibility_id("btn-recent")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_recent_requests_modal(window, cx);
                             })),
@@ -2032,6 +2125,7 @@ impl MitmDesktopApp {
                             .small()
                             .outline()
                             .label("Stub 规则")
+                            .accessibility_id("btn-stubs")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_stub_modal(None, window, cx);
                             })),
@@ -2053,6 +2147,8 @@ impl MitmDesktopApp {
                                     .loading(self.checking_ca_trust)
                                     .disabled(self.trusting_ca || self.checking_ca_trust)
                                     .label("✓ CA 已信任")
+                                    .accessibility_id("btn-trust-ca")
+                                    .accessibility_label("CA 已信任，点击重新检查")
                                     .tooltip("当前代理的 MITM CA 已被本机系统信任（点击重新检查）")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.check_active_ca_trust(true, cx);
@@ -2067,6 +2163,8 @@ impl MitmDesktopApp {
                                     } else {
                                         "⚠ 信任 CA"
                                     })
+                                    .accessibility_id("btn-trust-ca")
+                                    .accessibility_label("未信任 CA，点击安装并信任")
                                     .tooltip("检测到本机系统尚未信任当前代理的 MITM CA，点击一键安装并信任")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.trust_active_ca(cx);
@@ -2077,6 +2175,7 @@ impl MitmDesktopApp {
                                     .loading(self.trusting_ca)
                                     .disabled(self.trusting_ca)
                                     .label(if self.trusting_ca { "信任中…" } else { "信任 CA" })
+                                    .accessibility_id("btn-trust-ca")
                                     .tooltip("将当前代理的 MITM CA 证书一键安装到当前用户的系统信任库")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.trust_active_ca(cx);
@@ -2087,6 +2186,7 @@ impl MitmDesktopApp {
                                     .xsmall()
                                     .outline()
                                     .label("下载 CA")
+                                    .accessibility_id("btn-dl-ca")
                                     .tooltip("导出服务端 MITM CA 证书到本地")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.download_ca_dialog(cx);
@@ -2097,7 +2197,9 @@ impl MitmDesktopApp {
                                 Button::new("btn-ca-missing")
                                     .xsmall()
                                     .warning()
+                                    .aria_expanded(!self.ca_warning_dismissed)
                                     .label("⚠ 未配置 CA")
+                                    .accessibility_id("btn-ca-missing")
                                     .tooltip("当前代理未配置 MITM CA，无法进行 HTTPS MITM 解密（点击展开或收起说明）")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.ca_warning_dismissed = !this.ca_warning_dismissed;
@@ -2111,27 +2213,48 @@ impl MitmDesktopApp {
                             Button::new("btn-tls-err")
                                 .xsmall()
                                 .warning()
+                                .aria_expanded(self.show_tls_errors)
                                 .label(format!("⚠ CA 未信任 {tls_error_total}"))
+                                .accessibility_id("btn-tls-err")
+                                .accessibility_label(format!("CA 未信任错误 {tls_error_total} 次，点击展开详情"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.show_tls_errors = !this.show_tls_errors;
                                     cx.notify();
                                 })),
                         )
                     })
-                    .child(badge_pill(
-                        live_label,
-                        if self.live {
-                            theme.success.opacity(0.18)
-                        } else {
-                            theme.warning.opacity(0.18)
-                        },
-                        if self.live { theme.success } else { theme.warning },
-                    ))
-                    .child(badge_pill(
-                        format!("{} 条 · {}", self.records_total, format_bytes(db_bytes)),
-                        theme.secondary,
-                        theme.foreground,
-                    ))
+                    .child(
+                        div()
+                            .id("status-live")
+                            .role(Role::Status)
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(if self.live {
+                                theme.success.opacity(0.18)
+                            } else {
+                                theme.warning.opacity(0.18)
+                            })
+                            .text_color(if self.live { theme.success } else { theme.warning })
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .whitespace_nowrap()
+                            .child(a11y_text("status-live-text", live_label)),
+                    )
+                    .child(
+                        div()
+                            .id("status-records")
+                            .role(Role::Status)
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(theme.secondary)
+                            .text_color(theme.foreground)
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .whitespace_nowrap()
+                            .child(a11y_text("status-records-text", records_stats)),
+                    )
                     .child(
                         Button::new("btn-clear-records")
                             .xsmall()
@@ -2139,6 +2262,7 @@ impl MitmDesktopApp {
                             .ghost()
                             .disabled(self.records_total == 0)
                             .label("清空记录")
+                            .accessibility_id("btn-clear-records")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.modal = Some(ActiveModal::ConfirmClear);
                                 this.focus_root(window, cx);
@@ -2150,6 +2274,12 @@ impl MitmDesktopApp {
                             .xsmall()
                             .ghost()
                             .label(if self.config.dark_mode { "☀" } else { "☾" })
+                            .accessibility_id("btn-theme")
+                            .accessibility_label(if self.config.dark_mode {
+                                "切换为浅色主题"
+                            } else {
+                                "切换为深色主题"
+                            })
                             .tooltip("切换明暗主题")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.toggle_theme(window, cx);
@@ -2177,6 +2307,8 @@ impl MitmDesktopApp {
                         let btn = Button::new("btn-version")
                             .xsmall()
                             .label(ver_label)
+                            .accessibility_id("btn-version")
+                            .accessibility_label(tooltip.clone())
                             .tooltip(tooltip)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_preferences_modal(window, cx);
@@ -2188,6 +2320,8 @@ impl MitmDesktopApp {
                             .xsmall()
                             .ghost()
                             .label("⚙")
+                            .accessibility_id("btn-preferences")
+                            .accessibility_label("打开设置")
                             .tooltip("设置")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_preferences_modal(window, cx);
@@ -2196,8 +2330,13 @@ impl MitmDesktopApp {
             )
     }
 
-    fn render_update_banner(&self, status: &UpdateStatus, primary: gpui::Hsla, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_update_banner(
+        &self, status: &UpdateStatus, primary: gpui::Hsla, cx: &mut Context<Self>,
+    ) -> Stateful<gpui::Div> {
         let mut bar = div()
+            .id("update-banner")
+            .role(Role::Status)
+            .aria_label("应用更新通知")
             .px(px(12.))
             .py(px(6.))
             .bg(primary.opacity(0.12))
@@ -2217,10 +2356,9 @@ impl MitmDesktopApp {
                 let skip_ver = rel.version.clone();
                 let has_asset = rel.asset.is_some();
                 bar = bar
-                    .child(div().flex_1().min_w_0().child(format!(
-                        "发现新版本 v{}（当前 {}）",
-                        rel.version,
-                        version::display_tag()
+                    .child(div().flex_1().min_w_0().child(a11y_text(
+                        "upd-banner-text",
+                        format!("发现新版本 v{}（当前 {}）", rel.version, version::display_tag()),
                     )))
                     .child(
                         div()
@@ -2263,12 +2401,17 @@ impl MitmDesktopApp {
                                         cx.notify();
                                     })),
                             )
-                            .child(Button::new("upd-banner-dismiss").xsmall().ghost().label("×").on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.update_banner_dismissed = true;
-                                    cx.notify();
-                                }),
-                            )),
+                            .child(
+                                Button::new("upd-banner-dismiss")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("×")
+                                    .accessibility_label("关闭更新提示")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.update_banner_dismissed = true;
+                                        cx.notify();
+                                    })),
+                            ),
                     );
             }
             UpdateStatus::Downloading {
@@ -2286,14 +2429,14 @@ impl MitmDesktopApp {
                     ),
                     _ => format!("正在下载 MITM Desktop v{}：{}…", release.version, format_bytes(*downloaded)),
                 };
-                bar = bar.child(div().flex_1().min_w_0().child(text));
+                bar = bar.child(div().flex_1().min_w_0().child(a11y_text("upd-banner-text", text)));
             }
             UpdateStatus::Installing { version: ver } => {
                 bar = bar.child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(format!("正在安装 v{ver} 并准备重启应用…")),
+                        .child(a11y_text("upd-banner-text", format!("正在安装 v{ver} 并准备重启应用…"))),
                 );
             }
             UpdateStatus::ManualReady {
@@ -2307,7 +2450,7 @@ impl MitmDesktopApp {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(format!("v{ver} 安装包已就绪：{message}")),
+                            .child(a11y_text("upd-banner-text", format!("v{ver} 安装包已就绪：{message}"))),
                     )
                     .child(
                         div()
@@ -2332,6 +2475,7 @@ impl MitmDesktopApp {
                                     .xsmall()
                                     .ghost()
                                     .label("×")
+                                    .accessibility_label("关闭更新提示")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.update_banner_dismissed = true;
                                         cx.notify();
@@ -2357,6 +2501,9 @@ impl MitmDesktopApp {
         let group_filtered = !group_query.is_empty() || !self.target_suffix_filter.is_empty();
 
         div()
+            .id("mitm-sidebar")
+            .role(Role::Navigation)
+            .aria_label("侧边栏导航")
             .size_full()
             .bg(theme.sidebar)
             .flex()
@@ -2365,6 +2512,9 @@ impl MitmDesktopApp {
             .child(
                 // Targets section
                 div()
+                    .id("targets-section")
+                    .role(Role::Region)
+                    .aria_label("解密域名后缀")
                     .p(px(10.))
                     .border_b_1()
                     .border_color(border)
@@ -2377,52 +2527,76 @@ impl MitmDesktopApp {
                             .items_center()
                             .justify_between()
                             .child(
-                                div()
+                                a11y_heading("targets-heading", 2, "解密域名后缀")
                                     .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child("解密域名后缀"),
+                                    .font_weight(gpui::FontWeight::SEMIBOLD),
                             )
-                            .child(div().text_xs().text_color(muted).child(
+                            .child(div().text_xs().text_color(muted).child(a11y_text(
+                                "targets-count",
                                 if !self.targets.is_empty() && enabled_targets < self.targets.len() {
                                     format!("{enabled_targets}/{}", self.targets.len())
                                 } else {
                                     self.targets.len().to_string()
                                 },
-                            )),
+                            ))),
                     )
                     .child(
                         div()
                             .flex()
                             .gap(px(4.))
                             .child(
-                                div()
-                                    .flex_1()
-                                    .child(Input::new(&self.new_target_input).xsmall().cleanable(true)),
+                                div().flex_1().child(
+                                    Input::new(&self.new_target_input)
+                                        .xsmall()
+                                        .cleanable(true)
+                                        .aria_label("添加解密域名后缀")
+                                        .accessibility_id("input-new-target"),
+                                ),
                             )
-                            .child(Button::new("btn-add-target").xsmall().primary().label("添加").on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.submit_new_target(window, cx);
-                                }),
-                            )),
+                            .child(
+                                Button::new("btn-add-target")
+                                    .xsmall()
+                                    .primary()
+                                    .label("添加")
+                                    .accessibility_id("btn-add-target")
+                                    .accessibility_label("添加解密域名后缀")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_new_target(window, cx);
+                                    })),
+                            ),
                     )
                     .child(
                         div()
                             .id("targets-scroll")
+                            .role(Role::List)
+                            .aria_label("解密域名后缀列表")
                             .max_h(rpx(180.))
                             .overflow_y_scrollbar()
                             .flex()
                             .flex_col()
                             .gap(px(3.))
                             .when(self.targets.is_empty(), |d| {
-                                d.child(div().py(px(6.)).text_xs().text_color(muted).child("尚未配置目标后缀"))
+                                d.child(
+                                    div()
+                                        .py(px(6.))
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(a11y_text("targets-empty", "尚未配置目标后缀")),
+                                )
                             })
                             .children(self.targets.iter().map(|target| {
                                 let is_active = self.target_suffix_filter == target.suffix;
                                 let suf_click = target.suffix.clone();
                                 let tid = target.id;
                                 let next_en = !target.enabled;
+                                let filter_label = format!(
+                                    "按域名后缀 {} 筛选{}",
+                                    target.suffix,
+                                    if target.cli_managed { "（参数管理）" } else { "" }
+                                );
                                 div()
                                     .id(SharedString::from(format!("tgt-{}", target.id)))
+                                    .role(Role::ListItem)
                                     .px(px(6.))
                                     .py(px(4.))
                                     .rounded(px(5.))
@@ -2435,21 +2609,22 @@ impl MitmDesktopApp {
                                     .gap(px(4.))
                                     .child(
                                         div()
+                                            .id(SharedString::from(format!("tgt-flt-{tid}")))
+                                            .role(Role::Button)
+                                            .aria_toggled(if is_active { Toggled::True } else { Toggled::False })
+                                            .aria_label(filter_label)
                                             .flex_1()
                                             .overflow_hidden()
                                             .cursor_pointer()
-                                            .on_mouse_down(
-                                                gpui::MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    if this.target_suffix_filter == suf_click {
-                                                        this.target_suffix_filter.clear();
-                                                    } else {
-                                                        this.target_suffix_filter = suf_click.clone();
-                                                    }
-                                                    this.expanded_host.clear();
-                                                    cx.notify();
-                                                }),
-                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if this.target_suffix_filter == suf_click {
+                                                    this.target_suffix_filter.clear();
+                                                } else {
+                                                    this.target_suffix_filter = suf_click.clone();
+                                                }
+                                                this.expanded_host.clear();
+                                                cx.notify();
+                                            }))
                                             .flex()
                                             .items_center()
                                             .gap(px(4.))
@@ -2462,6 +2637,7 @@ impl MitmDesktopApp {
                                         Switch::new(SharedString::from(format!("tgt-sw-{tid}")))
                                             .xsmall()
                                             .checked(target.enabled)
+                                            .accessibility_label(format!("启用解密域名后缀 {}", target.suffix))
                                             .on_change(cx.listener(move |this, _, window, cx| {
                                                 this.toggle_target(tid, next_en, window, cx);
                                             })),
@@ -2474,6 +2650,7 @@ impl MitmDesktopApp {
                                                 .ghost()
                                                 .danger()
                                                 .label("×")
+                                                .accessibility_label(format!("删除解密域名后缀 {}", target.suffix))
                                                 .tooltip(format!("删除 {}", target.suffix))
                                                 .on_click(cx.listener(move |this, _, window, cx| {
                                                     this.confirm_delete_target(tid, suf_delete.clone(), window, cx);
@@ -2486,6 +2663,9 @@ impl MitmDesktopApp {
             .child(
                 // URL Groups tree
                 div()
+                    .id("url-groups-section")
+                    .role(Role::Region)
+                    .aria_label("URL 分类")
                     .flex_1()
                     .flex()
                     .flex_col()
@@ -2498,16 +2678,18 @@ impl MitmDesktopApp {
                             .items_center()
                             .justify_between()
                             .child(
-                                div()
+                                a11y_heading("url-groups-heading", 2, "URL 分类")
                                     .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child("URL 分类"),
+                                    .font_weight(gpui::FontWeight::SEMIBOLD),
                             )
-                            .child(div().text_xs().text_color(muted).child(if group_filtered {
-                                format!("{}/{}", filtered_groups.len(), self.groups.len())
-                            } else {
-                                self.groups.len().to_string()
-                            })),
+                            .child(div().text_xs().text_color(muted).child(a11y_text(
+                                "url-groups-count",
+                                if group_filtered {
+                                    format!("{}/{}", filtered_groups.len(), self.groups.len())
+                                } else {
+                                    self.groups.len().to_string()
+                                },
+                            ))),
                     )
                     .when(!self.target_suffix_filter.is_empty(), |el| {
                         el.child(
@@ -2515,16 +2697,25 @@ impl MitmDesktopApp {
                                 .xsmall()
                                 .outline()
                                 .label(format!("仅看后缀 {} ×", self.target_suffix_filter))
+                                .accessibility_label(format!("清除域名后缀 {} 筛选", self.target_suffix_filter))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.target_suffix_filter.clear();
                                     cx.notify();
                                 })),
                         )
                     })
-                    .child(Input::new(&self.group_search_input).xsmall().cleanable(true))
+                    .child(
+                        Input::new(&self.group_search_input)
+                            .xsmall()
+                            .cleanable(true)
+                            .aria_label("搜索 URL 分类")
+                            .accessibility_id("input-group-search"),
+                    )
                     .child(
                         div()
                             .id("groups-scroll")
+                            .role(Role::Tree)
+                            .aria_label("URL 分类树")
                             .flex_1()
                             .overflow_y_scrollbar()
                             .flex()
@@ -2533,6 +2724,10 @@ impl MitmDesktopApp {
                             .child(
                                 div()
                                     .id("grp-all")
+                                    .role(Role::TreeItem)
+                                    .aria_label("全部请求")
+                                    .aria_selected(self.filter.host.is_empty())
+                                    .aria_level(1)
                                     .px(px(8.))
                                     .py(px(5.))
                                     .rounded(px(5.))
@@ -2554,6 +2749,7 @@ impl MitmDesktopApp {
                                 let is_host_active = self.filter.host == group.host && self.filter.path.is_empty();
                                 let host_name = group.host.clone();
                                 let host_for_paths = group.host.clone();
+                                let host_aria = format!("{}（{} 条请求）", group.host, group.count);
 
                                 div()
                                     .flex()
@@ -2562,6 +2758,11 @@ impl MitmDesktopApp {
                                     .child(
                                         div()
                                             .id(SharedString::from(format!("grp-h-{}", group.host)))
+                                            .role(Role::TreeItem)
+                                            .aria_label(host_aria)
+                                            .aria_expanded(expanded)
+                                            .aria_selected(is_host_active)
+                                            .aria_level(1)
                                             .px(px(8.))
                                             .py(px(5.))
                                             .rounded(px(5.))
@@ -2595,8 +2796,13 @@ impl MitmDesktopApp {
                                                 self.filter.host == host_for_paths && self.filter.path == pitem.path;
                                             let h_click = host_for_paths.clone();
                                             let p_click = pitem.path.clone();
+                                            let path_aria = format!("{}（{} 条请求）", pitem.path, pitem.count);
                                             div()
                                                 .id(SharedString::from(format!("grp-p-{}-{pidx}", host_for_paths)))
+                                                .role(Role::TreeItem)
+                                                .aria_label(path_aria)
+                                                .aria_selected(active_path)
+                                                .aria_level(2)
                                                 .pl(px(20.))
                                                 .pr(px(8.))
                                                 .py(px(4.))
@@ -2635,6 +2841,9 @@ impl MitmDesktopApp {
         let record_count = self.records.len();
 
         div()
+            .id("mitm-records-panel")
+            .role(Role::Main)
+            .aria_label("MITM 请求记录")
             .size_full()
             .flex()
             .flex_col()
@@ -2642,6 +2851,9 @@ impl MitmDesktopApp {
             .child(
                 // Filters bar
                 div()
+                    .id("records-filter-bar")
+                    .role(Role::Search)
+                    .aria_label("请求筛选栏")
                     .px(px(10.))
                     .py(px(8.))
                     .border_b_1()
@@ -2656,39 +2868,63 @@ impl MitmDesktopApp {
                             .items_center()
                             .gap(px(6.))
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(rpx(160.))
-                                    .child(Input::new(&self.search_input).xsmall().cleanable(true)),
+                                div().flex_1().min_w(rpx(160.)).child(
+                                    Input::new(&self.search_input)
+                                        .xsmall()
+                                        .cleanable(true)
+                                        .aria_label("搜索 URL 或路径")
+                                        .accessibility_id("input-search-url"),
+                                ),
+                            )
+                            .child(
+                                div().w(rpx(115.)).child(
+                                    Input::new(&self.client_ip_input)
+                                        .xsmall()
+                                        .cleanable(true)
+                                        .aria_label("按客户端 IP 筛选")
+                                        .accessibility_id("input-filter-ip"),
+                                ),
+                            )
+                            .child(
+                                div().w(rpx(74.)).child(
+                                    Input::new(&self.status_input)
+                                        .xsmall()
+                                        .cleanable(true)
+                                        .aria_label("按状态码筛选")
+                                        .accessibility_id("input-filter-status"),
+                                ),
                             )
                             .child(
                                 div()
-                                    .w(rpx(115.))
-                                    .child(Input::new(&self.client_ip_input).xsmall().cleanable(true)),
-                            )
-                            .child(
-                                div()
-                                    .w(rpx(74.))
-                                    .child(Input::new(&self.status_input).xsmall().cleanable(true)),
-                            )
-                            .child(div().flex().gap(px(2.)).children(METHODS.iter().map(|&m| {
-                                let active = self.filter.method == m;
-                                let label = if m.is_empty() { "全部" } else { m };
-                                let m_val = m.to_owned();
-                                Button::new(SharedString::from(format!("flt-m-{label}")))
-                                    .xsmall()
-                                    .label(label)
-                                    .when(active, |b| b.primary())
-                                    .when(!active, |b| b.outline())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.filter.method = m_val.clone();
-                                        this.reset_and_reload_records(cx);
-                                    }))
-                            }))),
+                                    .id("records-method-filters")
+                                    .role(Role::Group)
+                                    .aria_label("按 HTTP 方法筛选")
+                                    .flex()
+                                    .gap(px(2.))
+                                    .children(METHODS.iter().map(|&m| {
+                                        let active = self.filter.method == m;
+                                        let label = if m.is_empty() { "全部" } else { m };
+                                        let m_val = m.to_owned();
+                                        Button::new(SharedString::from(format!("flt-m-{label}")))
+                                            .xsmall()
+                                            .label(label)
+                                            .toggled(active)
+                                            .accessibility_label(format!("筛选方法：{label}"))
+                                            .when(active, |b| b.primary())
+                                            .when(!active, |b| b.outline())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.filter.method = m_val.clone();
+                                                this.reset_and_reload_records(cx);
+                                            }))
+                                    })),
+                            ),
                     )
                     .when(has_filters, |el| {
                         el.child(
                             div()
+                                .id("records-active-chips")
+                                .role(Role::Group)
+                                .aria_label("当前筛选条件")
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
@@ -2699,6 +2935,7 @@ impl MitmDesktopApp {
                                             .xsmall()
                                             .outline()
                                             .label(format!("host: {} ×", self.filter.host))
+                                            .accessibility_label(format!("移除 host {} 筛选", self.filter.host))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.filter.host.clear();
                                                 this.filter.path.clear();
@@ -2713,6 +2950,7 @@ impl MitmDesktopApp {
                                             .xsmall()
                                             .outline()
                                             .label(format!("path: {} ×", self.filter.path))
+                                            .accessibility_label(format!("移除 path {} 筛选", self.filter.path))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.filter.path.clear();
                                                 this.reset_and_reload_records(cx);
@@ -2725,6 +2963,7 @@ impl MitmDesktopApp {
                                             .xsmall()
                                             .outline()
                                             .label(format!("{} ×", self.filter.method))
+                                            .accessibility_label(format!("移除方法 {} 筛选", self.filter.method))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.filter.method.clear();
                                                 this.reset_and_reload_records(cx);
@@ -2737,6 +2976,7 @@ impl MitmDesktopApp {
                                             .xsmall()
                                             .outline()
                                             .label(format!("状态 {} ×", self.filter.status))
+                                            .accessibility_label(format!("移除状态码 {} 筛选", self.filter.status))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.filter.status.clear();
                                                 this.status_input.update(cx, |s, cx| s.set_value("", window, cx));
@@ -2750,6 +2990,7 @@ impl MitmDesktopApp {
                                             .xsmall()
                                             .outline()
                                             .label(format!("客户端 {} ×", self.filter.client_ip))
+                                            .accessibility_label(format!("移除客户端 IP {} 筛选", self.filter.client_ip))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.filter.client_ip.clear();
                                                 this.client_ip_input.update(cx, |s, cx| s.set_value("", window, cx));
@@ -2763,6 +3004,7 @@ impl MitmDesktopApp {
                                             .xsmall()
                                             .outline()
                                             .label(format!("搜索 “{}” ×", self.filter.q))
+                                            .accessibility_label(format!("移除关键词 {} 筛选", self.filter.q))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.filter.q.clear();
                                                 this.search_input.update(cx, |s, cx| s.set_value("", window, cx));
@@ -2783,189 +3025,322 @@ impl MitmDesktopApp {
                     }),
             )
             .child(
-                // Table header
                 div()
-                    .px(px(10.))
-                    .py(px(6.))
-                    .border_b_1()
-                    .border_color(border)
-                    .bg(theme.table_head)
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme.table_head_foreground)
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(div().w(COL_TIME).flex_shrink_0().child("时间"))
-                    .child(div().w(COL_CLIENT).flex_shrink_0().child("客户端"))
-                    .child(div().w(COL_METHOD).flex_shrink_0().child("方法"))
-                    .child(div().flex_1().min_w_0().child("URL"))
-                    .child(div().w(COL_STATUS).flex_shrink_0().child("状态"))
-                    .child(div().w(COL_DURATION).flex_shrink_0().child("耗时"))
-                    .child(div().w(COL_CAPTURE).flex_shrink_0().child("抓取")),
-            )
-            .child(if record_count == 0 {
-                let ca_missing = self.settings.as_ref().is_some_and(|s| !s.ca_available);
-                let is_local = self.client.as_ref().is_some_and(MitmClient::is_local);
-                div()
+                    .id("records-table")
+                    .role(Role::Table)
+                    .aria_label(format!("MITM 请求记录表，已加载 {} / 共 {} 条", record_count, self.records_total))
+                    .aria_row_count(record_count + 1)
+                    .aria_column_count(7)
                     .flex_1()
+                    .min_h_0()
                     .flex()
                     .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(6.))
-                    .text_color(muted)
-                    .child(div().text_sm().child(if has_filters {
-                        "没有匹配的记录"
-                    } else if ca_missing {
-                        "未配置 MITM CA，无法解密 HTTPS 流量"
-                    } else {
-                        "等待 MITM 流量"
-                    }))
-                    .child(div().text_xs().child(if has_filters {
-                        "试试放宽筛选条件"
-                    } else if ca_missing {
-                        if is_local {
-                            "请前往「连接 → 内置代理」生成或配置 CA 证书并重启内置代理"
-                        } else {
-                            "远程服务端需通过 --mitm-ca-cert 与 --mitm-ca-key 配置 CA 后重启，MITM 解密与明文抓取才会生效"
-                        }
-                    } else if cfg!(target_os = "macos") {
-                        "命中目标的 HTTPS 请求会实时出现在这里（可在左上角连接按钮或菜单栏「连接…」管理本地与远程代理）"
-                    } else {
-                        "命中目标的 HTTPS 请求会实时出现在这里（可在左上角连接按钮或系统托盘「连接…」管理本地与远程代理）"
-                    }))
-                    .into_any_element()
-            } else {
-                div()
-                    .flex_1()
                     .overflow_hidden()
                     .child(
-                        uniform_list(
-                            "mitm-records-list",
-                            record_count,
-                            cx.processor(|this, range: std::ops::Range<usize>, _w, cx| {
-                                let theme = cx.theme();
-                                let border = theme.border;
-                                let muted = theme.muted_foreground;
-                                let active_bg = theme.table_active;
-                                let hover_bg = theme.table_hover;
+                        // Table header
+                        div()
+                            .id("records-table-header")
+                            .role(Role::Row)
+                            .aria_row_index(1)
+                            .px(px(10.))
+                            .py(px(6.))
+                            .border_b_1()
+                            .border_color(border)
+                            .bg(theme.table_head)
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.table_head_foreground)
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .id("col-time")
+                                    .role(Role::ColumnHeader)
+                                    .aria_column_index(1)
+                                    .aria_label("时间")
+                                    .w(COL_TIME)
+                                    .flex_shrink_0()
+                                    .child("时间"),
+                            )
+                            .child(
+                                div()
+                                    .id("col-client")
+                                    .role(Role::ColumnHeader)
+                                    .aria_column_index(2)
+                                    .aria_label("客户端")
+                                    .w(COL_CLIENT)
+                                    .flex_shrink_0()
+                                    .child("客户端"),
+                            )
+                            .child(
+                                div()
+                                    .id("col-method")
+                                    .role(Role::ColumnHeader)
+                                    .aria_column_index(3)
+                                    .aria_label("方法")
+                                    .w(COL_METHOD)
+                                    .flex_shrink_0()
+                                    .child("方法"),
+                            )
+                            .child(
+                                div()
+                                    .id("col-url")
+                                    .role(Role::ColumnHeader)
+                                    .aria_column_index(4)
+                                    .aria_label("URL")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child("URL"),
+                            )
+                            .child(
+                                div()
+                                    .id("col-status")
+                                    .role(Role::ColumnHeader)
+                                    .aria_column_index(5)
+                                    .aria_label("状态")
+                                    .w(COL_STATUS)
+                                    .flex_shrink_0()
+                                    .child("状态"),
+                            )
+                            .child(
+                                div()
+                                    .id("col-duration")
+                                    .role(Role::ColumnHeader)
+                                    .aria_column_index(6)
+                                    .aria_label("耗时")
+                                    .w(COL_DURATION)
+                                    .flex_shrink_0()
+                                    .child("耗时"),
+                            )
+                            .child(
+                                div()
+                                    .id("col-capture")
+                                    .role(Role::ColumnHeader)
+                                    .aria_column_index(7)
+                                    .aria_label("抓取")
+                                    .w(COL_CAPTURE)
+                                    .flex_shrink_0()
+                                    .child("抓取"),
+                            ),
+                    )
+                    .child(if record_count == 0 {
+                        let ca_missing = self.settings.as_ref().is_some_and(|s| !s.ca_available);
+                        let is_local = self.client.as_ref().is_some_and(MitmClient::is_local);
+                        div()
+                            .id("records-empty")
+                            .role(Role::Status)
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(6.))
+                            .text_color(muted)
+                            .child(div().text_sm().child(a11y_text(
+                                "records-empty-title",
+                                if has_filters {
+                                    "没有匹配的记录"
+                                } else if ca_missing {
+                                    "未配置 MITM CA，无法解密 HTTPS 流量"
+                                } else {
+                                    "等待 MITM 流量"
+                                },
+                            )))
+                            .child(div().text_xs().child(a11y_text(
+                                "records-empty-hint",
+                                if has_filters {
+                                    "试试放宽筛选条件"
+                                } else if ca_missing {
+                                    if is_local {
+                                        "请前往「连接 → 内置代理」生成或配置 CA 证书并重启内置代理"
+                                    } else {
+                                        "远程服务端需通过 --mitm-ca-cert 与 --mitm-ca-key 配置 CA 后重启，MITM 解密与明文抓取才会生效"
+                                    }
+                                } else if cfg!(target_os = "macos") {
+                                    "命中目标的 HTTPS 请求会实时出现在这里（可在左上角连接按钮或菜单栏「连接…」管理本地与远程代理）"
+                                } else {
+                                    "命中目标的 HTTPS 请求会实时出现在这里（可在左上角连接按钮或系统托盘「连接…」管理本地与远程代理）"
+                                },
+                            )))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .child(
+                                uniform_list(
+                                    "mitm-records-list",
+                                    record_count,
+                                    cx.processor(|this, range: std::ops::Range<usize>, _w, cx| {
+                                        let theme = cx.theme();
+                                        let border = theme.border;
+                                        let muted = theme.muted_foreground;
+                                        let active_bg = theme.table_active;
+                                        let hover_bg = theme.table_hover;
 
-                                range
-                                    .map(|idx| {
-                                        let rec = &this.records[idx];
-                                        let rec_id = rec.id.clone();
-                                        let selected = this.active_record_id.as_deref() == Some(&rec.id);
-                                        let ip_copy = rec.client_ip.clone();
-                                        let path_query = match &rec.query {
-                                            Some(q) if !q.is_empty() => format!("{}?{q}", rec.path),
-                                            _ => rec.path.clone(),
-                                        };
-                                        div()
-                                            .id(SharedString::from(format!("rec-row-{idx}")))
-                                            .w_full()
-                                            .h(RECORD_ROW_HEIGHT)
-                                            .px(px(10.))
-                                            .border_b_1()
-                                            .border_color(border.opacity(0.45))
-                                            .when(selected, |d| d.bg(active_bg))
-                                            .hover(|s| s.bg(hover_bg))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                if this.active_record_id.as_deref() == Some(&rec_id) {
-                                                    this.close_detail(window, cx);
-                                                } else {
-                                                    this.select_record(rec_id.clone(), window, cx);
-                                                }
-                                            }))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.))
-                                            .text_xs()
-                                            .child(
+                                        range
+                                            .map(|idx| {
+                                                let rec = &this.records[idx];
+                                                let rec_id = rec.id.clone();
+                                                let selected = this.active_record_id.as_deref() == Some(&rec.id);
+                                                let ip_copy = rec.client_ip.clone();
+                                                let ip_copy_a11y = rec.client_ip.clone();
+                                                let app_weak = cx.entity().downgrade();
+                                                let path_query = match &rec.query {
+                                                    Some(q) if !q.is_empty() => format!("{}?{q}", rec.path),
+                                                    _ => rec.path.clone(),
+                                                };
+                                                let time_str = format_time(rec.started_at_ms);
+                                                let client_str = format_client_addr(&rec.client_ip, rec.client_port);
+                                                let status_str = rec
+                                                    .status
+                                                    .map(|s| s.to_string())
+                                                    .unwrap_or_else(|| "进行中".to_owned());
+                                                let duration_str = format_duration(rec.duration_ms);
+                                                let capture_str = format_capture_state(&rec.capture_state);
+                                                let row_label = format!(
+                                                    "{} {} {}{} · {} · {} · {} · {}",
+                                                    rec.method,
+                                                    status_str,
+                                                    rec.host,
+                                                    path_query,
+                                                    duration_str,
+                                                    capture_str,
+                                                    time_str,
+                                                    client_str
+                                                );
+
                                                 div()
-                                                    .w(COL_TIME)
-                                                    .flex_shrink_0()
-                                                    .text_color(muted)
-                                                    .truncate()
-                                                    .child(format_time(rec.started_at_ms)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w(COL_CLIENT)
-                                                    .flex_shrink_0()
-                                                    .truncate()
-                                                    .text_color(muted)
-                                                    .on_mouse_down(
-                                                        gpui::MouseButton::Left,
-                                                        cx.listener(move |this, _, _, cx| {
-                                                            cx.stop_propagation();
-                                                            if copy_text_to_clipboard(&ip_copy).is_ok() {
-                                                                this.show_toast("IP 已复制".to_owned(), cx);
-                                                            }
-                                                        }),
-                                                    )
-                                                    .child(format_client_addr(&rec.client_ip, rec.client_port)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w(COL_METHOD)
-                                                    .flex_shrink_0()
-                                                    .child(method_badge(&rec.method, cx)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .overflow_hidden()
+                                                    .id(SharedString::from(format!("rec-row-{}", rec.id)))
+                                                    .role(Role::Row)
+                                                    .aria_row_index(idx + 2)
+                                                    .aria_selected(selected)
+                                                    .aria_label(row_label)
+                                                    .w_full()
+                                                    .h(RECORD_ROW_HEIGHT)
+                                                    .px(px(10.))
+                                                    .border_b_1()
+                                                    .border_color(border.opacity(0.45))
+                                                    .when(selected, |d| d.bg(active_bg))
+                                                    .hover(|s| s.bg(hover_bg))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        if this.active_record_id.as_deref() == Some(&rec_id) {
+                                                            this.close_detail(window, cx);
+                                                        } else {
+                                                            this.select_record(rec_id.clone(), window, cx);
+                                                        }
+                                                    }))
                                                     .flex()
                                                     .items_center()
-                                                    .gap(px(2.))
+                                                    .gap(px(8.))
+                                                    .text_xs()
                                                     .child(
                                                         div()
-                                                            .min_w_0()
-                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .w(COL_TIME)
+                                                            .flex_shrink_0()
+                                                            .text_color(muted)
                                                             .truncate()
-                                                            .child(rec.host.clone()),
+                                                            .child(time_str),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!("rec-ip-{}", rec.id)))
+                                                            .role(Role::Button)
+                                                            .aria_label(format!("复制客户端 IP {}", rec.client_ip))
+                                                            .w(COL_CLIENT)
+                                                            .flex_shrink_0()
+                                                            .truncate()
+                                                            .text_color(muted)
+                                                            .on_mouse_down(
+                                                                gpui::MouseButton::Left,
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    if copy_text_to_clipboard(&ip_copy).is_ok() {
+                                                                        this.show_toast("IP 已复制".to_owned(), cx);
+                                                                    }
+                                                                }),
+                                                            )
+                                                            .on_a11y_action(
+                                                                AccessibleAction::Click,
+                                                                move |_, _, cx| {
+                                                                    if copy_text_to_clipboard(&ip_copy_a11y).is_ok()
+                                                                        && let Some(app) = app_weak.upgrade()
+                                                                    {
+                                                                        app.update(cx, |this, cx| {
+                                                                            this.show_toast("IP 已复制".to_owned(), cx);
+                                                                        });
+                                                                    }
+                                                                },
+                                                            )
+                                                            .child(client_str),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(COL_METHOD)
+                                                            .flex_shrink_0()
+                                                            .child(method_badge(&rec.method, cx)),
                                                     )
                                                     .child(
                                                         div()
                                                             .flex_1()
                                                             .min_w_0()
+                                                            .overflow_hidden()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(2.))
+                                                            .child(
+                                                                div()
+                                                                    .min_w_0()
+                                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                    .truncate()
+                                                                    .child(rec.host.clone()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .text_color(muted)
+                                                                    .truncate()
+                                                                    .child(path_query),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(COL_STATUS)
+                                                            .flex_shrink_0()
+                                                            .child(status_badge(rec.status, cx)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(COL_DURATION)
+                                                            .flex_shrink_0()
                                                             .text_color(muted)
                                                             .truncate()
-                                                            .child(path_query),
-                                                    ),
-                                            )
-                                            .child(
-                                                div().w(COL_STATUS).flex_shrink_0().child(status_badge(rec.status, cx)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w(COL_DURATION)
-                                                    .flex_shrink_0()
-                                                    .text_color(muted)
-                                                    .truncate()
-                                                    .child(format_duration(rec.duration_ms)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w(COL_CAPTURE)
-                                                    .flex_shrink_0()
-                                                    .child(capture_state_badge(&rec.capture_state, cx)),
-                                            )
-                                    })
-                                    .collect()
-                            }),
-                        )
-                        .size_full()
-                        .track_scroll(&self.records_scroll),
-                    )
-                    .into_any_element()
-            })
+                                                            .child(duration_str),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(COL_CAPTURE)
+                                                            .flex_shrink_0()
+                                                            .child(capture_state_badge(&rec.capture_state, cx)),
+                                                    )
+                                            })
+                                            .collect()
+                                    }),
+                                )
+                                .size_full()
+                                .track_scroll(&self.records_scroll),
+                            )
+                            .into_any_element()
+                    }),
+            )
             .child(
                 // Table footer: pin-to-latest / history dirty / load more pagination
                 div()
+                    .id("records-footer")
+                    .role(Role::Status)
                     .px(px(10.))
                     .py(px(6.))
                     .border_t_1()
@@ -2976,15 +3351,18 @@ impl MitmDesktopApp {
                     .justify_between()
                     .text_xs()
                     .text_color(muted)
-                    .child(format!(
-                        "已加载 {} / 共 {} 条{}",
-                        self.records.len(),
-                        self.records_total,
-                        if self.pin_to_latest {
-                            " · 跟随最新"
-                        } else {
-                            " · 历史快照已暂停更新"
-                        }
+                    .child(a11y_text(
+                        "records-footer-summary",
+                        format!(
+                            "已加载 {} / 共 {} 条{}",
+                            self.records.len(),
+                            self.records_total,
+                            if self.pin_to_latest {
+                                " · 跟随最新"
+                            } else {
+                                " · 历史快照已暂停更新"
+                            }
+                        ),
                     ))
                     .child(
                         div()
@@ -3024,7 +3402,12 @@ impl MitmDesktopApp {
                                 )
                             })
                             .when(self.next_before.is_none() && !self.records.is_empty(), |d| {
-                                d.child(div().text_xs().text_color(muted).child("已到最早记录"))
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(a11y_text("records-footer-oldest", "已到最早记录")),
+                                )
                             }),
                     ),
             )
@@ -3046,9 +3429,12 @@ impl MitmDesktopApp {
                 div()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child(format!(
-                        "将删除数据库中的全部 {} 条明文抓取记录，此操作不可撤销。已配置的解密域名后缀与 Stub 规则会保留。",
-                        self.records_total
+                    .child(a11y_text(
+                        "clr-body",
+                        format!(
+                            "将删除数据库中的全部 {} 条明文抓取记录，此操作不可撤销。已配置的解密域名后缀与 Stub 规则会保留。",
+                            self.records_total
+                        ),
                     ))
                     .into_any_element(),
                 "clr",
@@ -3073,13 +3459,13 @@ impl MitmDesktopApp {
                             div()
                                 .text_sm()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child(suffix.clone()),
+                                .child(a11y_text("tgt-del-suffix", suffix.clone())),
                         )
                         .child(
-                            div()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
-                                .child("删除后，此后缀不再用于新连接的解密匹配。已建立的连接和 Stub 规则保留。"),
+                            div().text_sm().text_color(theme.muted_foreground).child(a11y_text(
+                                "tgt-del-hint",
+                                "删除后，此后缀不再用于新连接的解密匹配。已建立的连接和 Stub 规则保留。",
+                            )),
                         )
                         .into_any_element(),
                     "tgt-del",
@@ -3133,6 +3519,9 @@ impl MitmDesktopApp {
     ) -> gpui::AnyElement {
         let theme = cx.theme();
         div()
+            .id(SharedString::from(format!("{id_prefix}-dialog")))
+            .role(Role::AlertDialog)
+            .aria_label(title)
             .w(rpx(440.))
             .bg(theme.background)
             .border_1()
@@ -3143,7 +3532,11 @@ impl MitmDesktopApp {
             .flex()
             .flex_col()
             .gap(px(12.))
-            .child(div().text_base().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+            .child(
+                a11y_heading(format!("{id_prefix}-title"), 1, title)
+                    .text_base()
+                    .font_weight(gpui::FontWeight::SEMIBOLD),
+            )
             .child(body)
             .child(
                 div()
@@ -3182,6 +3575,8 @@ impl MitmDesktopApp {
         Some(
             div()
                 .id("image-lightbox")
+                .role(Role::Dialog)
+                .aria_label("图片大图预览")
                 .absolute()
                 .inset_0()
                 .bg(gpui::hsla(0.0, 0.0, 0.0, 0.85))
@@ -3197,6 +3592,9 @@ impl MitmDesktopApp {
                 }))
                 .child(
                     div()
+                        .id("lb-toolbar")
+                        .role(Role::Toolbar)
+                        .aria_label("图片缩放工具栏")
                         .px(px(16.))
                         .py(px(10.))
                         .bg(theme.background)
@@ -3215,6 +3613,7 @@ impl MitmDesktopApp {
                                         .small()
                                         .outline()
                                         .label("－")
+                                        .accessibility_label("缩小图片")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             if let Some(lb) = &mut this.lightbox {
                                                 lb.zoom = (lb.zoom / 1.2).clamp(0.1, 10.0);
@@ -3222,12 +3621,18 @@ impl MitmDesktopApp {
                                             }
                                         })),
                                 )
-                                .child(div().text_xs().child(format!("{}%", (lb.zoom * 100.0).round() as i32)))
+                                .child(
+                                    div().text_xs().child(a11y_text(
+                                        "lb-zoom-pct",
+                                        format!("{}%", (lb.zoom * 100.0).round() as i32),
+                                    )),
+                                )
                                 .child(
                                     Button::new("lb-zoom-in")
                                         .small()
                                         .outline()
                                         .label("＋")
+                                        .accessibility_label("放大图片")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             if let Some(lb) = &mut this.lightbox {
                                                 lb.zoom = (lb.zoom * 1.2).clamp(0.1, 10.0);
@@ -3240,6 +3645,7 @@ impl MitmDesktopApp {
                                         .small()
                                         .outline()
                                         .label("100%")
+                                        .accessibility_label("重置图片缩放为 100%")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             if let Some(lb) = &mut this.lightbox {
                                                 lb.zoom = 1.0;
@@ -3247,19 +3653,22 @@ impl MitmDesktopApp {
                                             }
                                         })),
                                 )
-                                .child(
-                                    div().text_xs().text_color(theme.muted_foreground).child(format!(
-                                        "{} × {} · 滚轮缩放 · 点击空白或 Esc 关闭",
-                                        lb.width, lb.height
-                                    )),
-                                ),
+                                .child(div().text_xs().text_color(theme.muted_foreground).child(a11y_text(
+                                    "lb-meta",
+                                    format!("{} × {} · 滚轮缩放 · 点击空白或 Esc 关闭", lb.width, lb.height),
+                                ))),
                         )
-                        .child(Button::new("lb-close").small().ghost().label("×").on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.lightbox = None;
-                                cx.notify();
-                            },
-                        ))),
+                        .child(
+                            Button::new("lb-close")
+                                .small()
+                                .ghost()
+                                .label("×")
+                                .accessibility_label("关闭图片预览")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.lightbox = None;
+                                    cx.notify();
+                                })),
+                        ),
                 )
                 .child(
                     div()
@@ -3275,6 +3684,9 @@ impl MitmDesktopApp {
                         }))
                         .child(
                             div()
+                                .id("lb-image")
+                                .role(Role::Image)
+                                .aria_label(format!("预览图片 {} × {}", lb.width, lb.height))
                                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
                                 })

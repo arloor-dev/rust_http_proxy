@@ -2,7 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use gpui::{
     AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
+    Role, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::Disableable as _;
@@ -13,8 +14,8 @@ use gpui_component::scroll::ScrollableElement as _;
 
 use crate::format::format_time;
 use crate::model::{RecentProxyRequest, Target};
-use crate::ui::method_badge;
 use crate::ui::scaled::{modal_max_size, rpx};
+use crate::ui::{a11y_heading, a11y_text, method_badge};
 use crate::url_groups::domain_suffixes;
 
 #[derive(Clone, Debug)]
@@ -87,6 +88,9 @@ impl Render for RecentRequestsView {
         };
 
         div()
+            .id("recent-requests-modal")
+            .role(Role::Dialog)
+            .aria_label("最近代理请求")
             .flex()
             .flex_col()
             .w(rpx(780.))
@@ -117,19 +121,21 @@ impl Render for RecentRequestsView {
                             .flex_col()
                             .gap(px(2.))
                             .child(
-                                div()
+                                a11y_heading("recent-title", 1, "最近代理请求")
                                     .text_base()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child("最近代理请求"),
+                                    .font_weight(gpui::FontWeight::SEMIBOLD),
                             )
-                            .child(div().text_xs().text_color(muted).child(if query.is_empty() {
-                                format!(
-                                    "显示代理进程最近 {} 条普通请求，可选择域名后缀级别一键加入 MITM 目标",
-                                    self.requests.len()
-                                )
-                            } else {
-                                format!("匹配 {} / 共 {} 条请求", filtered.len(), self.requests.len())
-                            })),
+                            .child(div().text_xs().text_color(muted).child(a11y_text(
+                                "recent-subtitle",
+                                if query.is_empty() {
+                                    format!(
+                                        "显示代理进程最近 {} 条普通请求，可选择域名后缀级别一键加入 MITM 目标",
+                                        self.requests.len()
+                                    )
+                                } else {
+                                    format!("匹配 {} / 共 {} 条请求", filtered.len(), self.requests.len())
+                                },
+                            ))),
                     )
                     .child(
                         div()
@@ -138,14 +144,19 @@ impl Render for RecentRequestsView {
                             .items_center()
                             .gap(px(8.))
                             .child(
-                                div()
-                                    .w(rpx(220.))
-                                    .child(Input::new(&self.filter_input).small().cleanable(true)),
+                                div().w(rpx(220.)).child(
+                                    Input::new(&self.filter_input)
+                                        .small()
+                                        .cleanable(true)
+                                        .aria_label("筛选最近代理请求")
+                                        .accessibility_id("input-recent-filter"),
+                                ),
                             )
                             .child(
                                 Button::new("recent-refresh")
                                     .small()
                                     .label("刷新")
+                                    .accessibility_label("刷新最近代理请求")
                                     .on_click(cx.listener(|_, _, _, cx| {
                                         cx.emit(RecentRequestsEvent::Refresh);
                                     })),
@@ -155,6 +166,7 @@ impl Render for RecentRequestsView {
                                     .ghost()
                                     .small()
                                     .label("×")
+                                    .accessibility_label("关闭最近代理请求")
                                     .on_click(cx.listener(|_, _, _, cx| {
                                         cx.emit(RecentRequestsEvent::Close);
                                     })),
@@ -164,6 +176,8 @@ impl Render for RecentRequestsView {
             .child(
                 div()
                     .id("recent-requests-list")
+                    .role(Role::List)
+                    .aria_label("最近代理请求列表")
                     .flex_1()
                     .overflow_y_scrollbar()
                     .p(px(12.))
@@ -173,22 +187,30 @@ impl Render for RecentRequestsView {
                     .when(filtered.is_empty(), |el| {
                         el.child(
                             div()
+                                .id("recent-empty")
+                                .role(Role::Status)
                                 .py(px(64.))
                                 .flex()
                                 .flex_col()
                                 .items_center()
                                 .gap(px(6.))
                                 .text_color(muted)
-                                .child(div().text_sm().child(if query.is_empty() {
-                                    "还没有代理请求"
-                                } else {
-                                    "没有匹配的代理请求"
-                                }))
-                                .child(div().text_xs().child(if query.is_empty() {
-                                    "通过本代理访问 HTTP 或 HTTPS 地址后，请求会出现在这里。"
-                                } else {
-                                    "试试更换关键词或清空筛选条件。"
-                                })),
+                                .child(div().text_sm().child(a11y_text(
+                                    "recent-empty-title",
+                                    if query.is_empty() {
+                                        "还没有代理请求"
+                                    } else {
+                                        "没有匹配的代理请求"
+                                    },
+                                )))
+                                .child(div().text_xs().child(a11y_text(
+                                    "recent-empty-hint",
+                                    if query.is_empty() {
+                                        "通过本代理访问 HTTP 或 HTTPS 地址后，请求会出现在这里。"
+                                    } else {
+                                        "试试更换关键词或清空筛选条件。"
+                                    },
+                                ))),
                         )
                     })
                     .children(filtered.into_iter().map(|req| {
@@ -202,8 +224,11 @@ impl Render for RecentRequestsView {
                             .unwrap_or_default();
                         let already_added = existing.contains(&selected_suffix);
                         let add_suffix = selected_suffix.clone();
+                        let time_str = format_time(req.started_at_ms);
 
                         div()
+                            .id(SharedString::from(format!("rec-card-{req_id}")))
+                            .role(Role::ListItem)
                             .p(px(10.))
                             .rounded(px(6.))
                             .border_1()
@@ -218,15 +243,17 @@ impl Render for RecentRequestsView {
                                     .items_center()
                                     .gap(px(8.))
                                     .child(method_badge(&req.method, cx))
-                                    .child(div().text_xs().text_color(muted).child(format_time(req.started_at_ms)))
-                                    .child(div().text_xs().text_color(muted).child(req.client_ip.clone())),
+                                    .child(div().text_xs().text_color(muted).child(a11y_text(
+                                        "meta",
+                                        format!("{} · {} · {}", req.method, time_str, req.client_ip),
+                                    ))),
                             )
                             .child(
                                 div()
                                     .text_sm()
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .truncate()
-                                    .child(req.url.clone()),
+                                    .child(a11y_text("url", req.url.clone())),
                             )
                             .child(
                                 div()
@@ -250,6 +277,7 @@ impl Render for RecentRequestsView {
                                                 Button::new(SharedString::from(format!("rec-suf-{req_id}-{i}")))
                                                     .xsmall()
                                                     .label(label)
+                                                    .toggled(is_sel)
                                                     .when(is_sel, |b| b.primary())
                                                     .when(!is_sel, |b| b.outline())
                                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -266,6 +294,11 @@ impl Render for RecentRequestsView {
                                                 .when(already_added, |b| b.ghost())
                                                 .disabled(add_suffix.is_empty() || already_added)
                                                 .label(if already_added { "已添加" } else { "加入目标" })
+                                                .accessibility_label(if already_added {
+                                                    format!("{add_suffix} 已添加为目标")
+                                                } else {
+                                                    format!("将 {add_suffix} 加入解密目标")
+                                                })
                                                 .on_click(cx.listener(move |_, _, _, cx| {
                                                     if !add_suffix.is_empty() {
                                                         cx.emit(RecentRequestsEvent::AddTarget(add_suffix.clone()));

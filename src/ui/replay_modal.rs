@@ -1,6 +1,6 @@
 use gpui::{
     AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    Role, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::Sizable as _;
@@ -14,7 +14,7 @@ use crate::clipboard::copy_text_to_clipboard;
 use crate::format::{format_bytes, format_headers, pretty_body};
 use crate::model::RecordDetail;
 use crate::ui::scaled::{modal_max_size, mono_text_size, rpx};
-use crate::ui::status_badge;
+use crate::ui::{a11y_heading, a11y_text, status_badge};
 
 const REPLAY_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"];
 
@@ -164,6 +164,9 @@ impl Render for ReplayModalView {
         let max_size = modal_max_size(window);
 
         div()
+            .id("replay-modal")
+            .role(Role::Dialog)
+            .aria_label("重放请求")
             .flex()
             .flex_col()
             .w(rpx(920.))
@@ -195,18 +198,17 @@ impl Render for ReplayModalView {
                             .items_center()
                             .gap(px(10.))
                             .child(
-                                div()
+                                a11y_heading("replay-title", 1, "重放请求 (Replay)")
                                     .flex_none()
                                     .text_base()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child("重放请求 (Replay)"),
+                                    .font_weight(gpui::FontWeight::SEMIBOLD),
                             )
                             .child(
                                 div()
                                     .min_w_0()
                                     .text_xs()
                                     .text_color(muted)
-                                    .child("修改参数后可经由当前 MITM 代理或直连重发"),
+                                    .child(a11y_text("replay-subtitle", "修改参数后可经由当前 MITM 代理或直连重发")),
                             ),
                     )
                     .child(
@@ -214,6 +216,7 @@ impl Render for ReplayModalView {
                             .ghost()
                             .small()
                             .label("×")
+                            .accessibility_label("关闭重放请求")
                             .on_click(cx.listener(|_, _, _, cx| {
                                 cx.emit(ReplayModalEvent::Close);
                             })),
@@ -235,6 +238,9 @@ impl Render for ReplayModalView {
                             .gap(px(8.))
                             .child(
                                 div()
+                                    .id("replay-methods")
+                                    .role(Role::Group)
+                                    .aria_label("HTTP 方法")
                                     .flex()
                                     .flex_none()
                                     .gap(px(3.))
@@ -244,6 +250,8 @@ impl Render for ReplayModalView {
                                         Button::new(SharedString::from(format!("replay-m-{m}")))
                                             .xsmall()
                                             .label(*m)
+                                            .toggled(selected)
+                                            .accessibility_label(format!("请求方法 {m}"))
                                             .when(selected, |b| b.primary())
                                             .when(!selected, |b| b.outline())
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -252,7 +260,14 @@ impl Render for ReplayModalView {
                                             }))
                                     })),
                             )
-                            .child(div().flex_1().min_w_0().child(Input::new(&self.url_input).small()))
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&self.url_input)
+                                        .small()
+                                        .aria_label("重放请求 URL")
+                                        .accessibility_id("input-replay-url"),
+                                ),
+                            )
                             .child(
                                 div().flex_none().child(
                                     Button::new("replay-send")
@@ -260,6 +275,11 @@ impl Render for ReplayModalView {
                                         .small()
                                         .loading(self.sending)
                                         .label(if self.sending { "发送中…" } else { "▶ 发送" })
+                                        .accessibility_label(if self.sending {
+                                            "正在发送重放请求"
+                                        } else {
+                                            "发送重放请求"
+                                        })
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.send(window, cx);
                                         })),
@@ -272,7 +292,8 @@ impl Render for ReplayModalView {
                             .flex_wrap()
                             .items_center()
                             .gap(px(18.))
-                            .child(
+                            .child({
+                                let via_label = format!("经由代理转发 ({})", self.client.origin());
                                 div()
                                     .flex()
                                     .items_center()
@@ -281,17 +302,14 @@ impl Render for ReplayModalView {
                                         Switch::new("replay-via-proxy")
                                             .small()
                                             .checked(self.via_proxy)
+                                            .accessibility_label(via_label.clone())
                                             .on_change(cx.listener(|this, checked, _, cx| {
                                                 this.via_proxy = *checked;
                                                 cx.notify();
                                             })),
                                     )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .child(format!("经由代理转发 ({})", self.client.origin())),
-                                    ),
-                            )
+                                    .child(div().text_xs().child(a11y_text("replay-via-proxy-label", via_label)))
+                            })
                             .child(
                                 div()
                                     .flex()
@@ -301,24 +319,31 @@ impl Render for ReplayModalView {
                                         Switch::new("replay-insecure")
                                             .small()
                                             .checked(self.accept_invalid_certs)
+                                            .accessibility_label("忽略 MITM/自签 TLS 证书校验")
                                             .on_change(cx.listener(|this, checked, _, cx| {
                                                 this.accept_invalid_certs = *checked;
                                                 cx.notify();
                                             })),
                                     )
-                                    .child(div().text_xs().child("忽略 MITM/自签 TLS 证书校验")),
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .child(a11y_text("replay-insecure-label", "忽略 MITM/自签 TLS 证书校验")),
+                                    ),
                             ),
                     ),
             )
             .when_some(self.error.clone(), |el, err| {
                 el.child(
                     div()
+                        .id("replay-error")
+                        .role(Role::Alert)
                         .px(px(14.))
                         .py(px(8.))
                         .bg(theme.danger.opacity(0.15))
                         .text_color(theme.danger)
                         .text_sm()
-                        .child(err),
+                        .child(a11y_text("replay-error-text", err)),
                 )
             })
             .child(
@@ -329,6 +354,9 @@ impl Render for ReplayModalView {
                     .overflow_hidden()
                     .child(
                         div()
+                            .id("replay-request-pane")
+                            .role(Role::Region)
+                            .aria_label("重放请求内容")
                             .w(rpx(420.))
                             .flex_none()
                             .border_r_1()
@@ -342,8 +370,18 @@ impl Render for ReplayModalView {
                                     .flex()
                                     .flex_col()
                                     .gap(px(4.))
-                                    .child(div().text_xs().text_color(muted).child("请求头 (Key: Value)"))
-                                    .child(Textarea::new(&self.headers_input).h(px(180.))),
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(a11y_text("replay-hdrs-label", "请求头 (Key: Value)")),
+                                    )
+                                    .child(
+                                        Textarea::new(&self.headers_input)
+                                            .h(px(180.))
+                                            .aria_label("重放请求头")
+                                            .accessibility_id("input-replay-headers"),
+                                    ),
                             )
                             .child(
                                 div()
@@ -351,12 +389,25 @@ impl Render for ReplayModalView {
                                     .flex()
                                     .flex_col()
                                     .gap(px(4.))
-                                    .child(div().text_xs().text_color(muted).child("请求 Body"))
-                                    .child(Textarea::new(&self.body_input).h(px(260.))),
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(a11y_text("replay-body-label", "请求 Body")),
+                                    )
+                                    .child(
+                                        Textarea::new(&self.body_input)
+                                            .h(px(260.))
+                                            .aria_label("重放请求 Body")
+                                            .accessibility_id("input-replay-body"),
+                                    ),
                             ),
                     )
                     .child(
                         div()
+                            .id("replay-response-pane")
+                            .role(Role::Region)
+                            .aria_label("重放响应结果")
                             .flex_1()
                             .p(px(12.))
                             .flex()
@@ -365,17 +416,22 @@ impl Render for ReplayModalView {
                             .overflow_hidden()
                             .child(match &self.response {
                                 None => div()
+                                    .id("replay-resp-empty")
+                                    .role(Role::Status)
                                     .flex_1()
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .text_sm()
                                     .text_color(muted)
-                                    .child(if self.sending {
-                                        "正在等待响应…"
-                                    } else {
-                                        "点击右上角「▶ 发送」执行请求重放"
-                                    })
+                                    .child(a11y_text(
+                                        "replay-resp-empty-text",
+                                        if self.sending {
+                                            "正在等待响应…"
+                                        } else {
+                                            "点击右上角「▶ 发送」执行请求重放"
+                                        },
+                                    ))
                                     .into_any_element(),
                                 Some(resp) => {
                                     let body_copy = resp.body.clone();
@@ -399,11 +455,15 @@ impl Render for ReplayModalView {
                                                         .items_center()
                                                         .gap(px(8.))
                                                         .child(status_badge(Some(resp.status), cx))
-                                                        .child(div().text_xs().text_color(muted).child(format!(
-                                                            "{} · {}ms · {}",
-                                                            resp.version,
-                                                            resp.duration_ms,
-                                                            format_bytes(resp.body_bytes as u64)
+                                                        .child(div().text_xs().text_color(muted).child(a11y_text(
+                                                            "replay-resp-meta",
+                                                            format!(
+                                                                "状态 {} · {} · {}ms · {}",
+                                                                resp.status,
+                                                                resp.version,
+                                                                resp.duration_ms,
+                                                                format_bytes(resp.body_bytes as u64)
+                                                            ),
                                                         ))),
                                                 )
                                                 .child(
@@ -425,6 +485,8 @@ impl Render for ReplayModalView {
                                         .child(
                                             div()
                                                 .id("replay-resp-headers")
+                                                .role(Role::List)
+                                                .aria_label("重放响应头列表")
                                                 .max_h(rpx(140.))
                                                 .overflow_y_scrollbar()
                                                 .p(px(8.))
@@ -433,24 +495,27 @@ impl Render for ReplayModalView {
                                                 .flex()
                                                 .flex_col()
                                                 .gap(px(2.))
-                                                .children(resp.headers.iter().map(|(k, v)| {
+                                                .children(resp.headers.iter().enumerate().map(|(i, (k, v))| {
                                                     div()
+                                                        .id(SharedString::from(format!("replay-rh-{i}")))
+                                                        .role(Role::ListItem)
                                                         .flex()
                                                         .gap(px(6.))
                                                         .text_xs()
                                                         .child(
                                                             div()
                                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                                .child(format!("{k}:")),
+                                                                .child(a11y_text("k", format!("{k}:"))),
                                                         )
-                                                        .child(div().text_color(muted).child(v.clone()))
+                                                        .child(div().text_color(muted).child(a11y_text("v", v.clone())))
                                                 })),
                                         )
                                         .child(
                                             div().flex_1().min_h(px(200.)).child(
                                                 Editor::new(&self.response_body_editor)
                                                     .text_size(mono_text_size(cx))
-                                                    .readonly(true),
+                                                    .readonly(true)
+                                                    .aria_label("重放响应 Body"),
                                             ),
                                         )
                                         .into_any_element()
