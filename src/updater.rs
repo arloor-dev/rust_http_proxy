@@ -579,6 +579,12 @@ try {
     if (Test-Path $stagedScript) {
         Copy-Item -LiteralPath $stagedScript -Destination (Join-Path $InstallDir 'package-windows.ps1') -Force
     }
+    $stagedFonts = Join-Path $StageDir 'fonts'
+    if (Test-Path $stagedFonts) {
+        $targetFonts = Join-Path $InstallDir 'fonts'
+        New-Item -ItemType Directory -Path $targetFonts -Force | Out-Null
+        Copy-Item -Path (Join-Path $stagedFonts '*') -Destination $targetFonts -Recurse -Force
+    }
     $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\MITMDesktop'
     if (Test-Path $uninstallKey) {
         Set-ItemProperty -Path $uninstallKey -Name 'DisplayVersion' -Value $NewVersion -ErrorAction SilentlyContinue

@@ -1601,9 +1601,16 @@ impl Render for MitmDesktopApp {
             _ => false,
         };
 
+        let font_family = cx.theme().font_family.clone();
+
         div()
             .id("mitm-desktop-root")
             .track_focus(&self.focus_handle)
+            .font_family(font_family)
+            .when_some(crate::fonts::ui_font_fallbacks(), |mut el, fallbacks| {
+                el.style().text.font_fallbacks = Some(fallbacks);
+                el
+            })
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let ks = &ev.keystroke;
                 if ks.key == "escape" {

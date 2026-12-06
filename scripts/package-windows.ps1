@@ -90,11 +90,106 @@ if (-not $SkipBuild) {
 }
 if (-not (Test-Path $BinPath)) { throw "release binary not found at $BinPath" }
 
+Write-Host "==> Ensuring bundled UI fonts (Inter + HarmonyOS Sans SC + JetBrains Mono)..."
+$FontsCacheDir = Join-Path $CrateDir 'assets\fonts'
+New-Item -ItemType Directory -Path $FontsCacheDir -Force | Out-Null
+
+$LocalFontDirs = @(
+    (Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Fonts'),
+    (Join-Path $env:SystemRoot 'Fonts')
+)
+
+function Find-LocalFontFile([string[]]$CandidateNames) {
+    foreach ($dir in $LocalFontDirs) {
+        if (-not $dir -or -not (Test-Path $dir)) { continue }
+        foreach ($name in $CandidateNames) {
+            $p = Join-Path $dir $name
+            if ((Test-Path $p) -and ((Get-Item $p).Length -gt 0)) {
+                return $p
+            }
+        }
+    }
+    return $null
+}
+
+function Ensure-FontPack {
+    param(
+        [string]$PackName,
+        [string]$ZipUrl,
+        [hashtable]$Targets
+    )
+    $missing = @()
+    foreach ($destName in $Targets.Keys) {
+        $destPath = Join-Path $FontsCacheDir $destName
+        if ((Test-Path $destPath) -and ((Get-Item $destPath).Length -gt 0)) {
+            continue
+        }
+        $localSrc = Find-LocalFontFile $Targets[$destName]
+        if ($localSrc) {
+            Copy-Item -Force $localSrc $destPath
+            Write-Host "    Copied local font $destName"
+            continue
+        }
+        $missing += $destName
+    }
+    if ($missing.Count -eq 0) { return }
+
+    $tmpZip = Join-Path $env:TEMP "mitm-font-$PackName-$([guid]::NewGuid().ToString('N')).zip"
+    $tmpExtract = Join-Path $env:TEMP "mitm-font-$PackName-extract-$([guid]::NewGuid().ToString('N'))"
+    try {
+        Write-Host "    Downloading $PackName fonts from $ZipUrl ..."
+        curl.exe -fsSL --retry 3 --connect-timeout 25 -o $tmpZip $ZipUrl
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $tmpZip)) {
+            throw "Failed to download $PackName fonts from $ZipUrl"
+        }
+        Expand-Archive -Path $tmpZip -DestinationPath $tmpExtract -Force
+        $allExtracted = Get-ChildItem -Path $tmpExtract -Recurse -File -Filter '*.ttf'
+        foreach ($destName in $missing) {
+            $candidates = $Targets[$destName]
+            $matched = $null
+            foreach ($cand in $candidates) {
+                $matched = $allExtracted | Where-Object { $_.Name -ieq $cand } | Select-Object -First 1
+                if ($matched) { break }
+            }
+            if (-not $matched) {
+                throw "Expected font file ($($candidates -join ' / ')) not found inside $ZipUrl"
+            }
+            Copy-Item -Force $matched.FullName (Join-Path $FontsCacheDir $destName)
+            Write-Host "    Extracted $destName"
+        }
+    } finally {
+        Remove-Item -Force $tmpZip -ErrorAction SilentlyContinue
+        Remove-Item -Recurse -Force $tmpExtract -ErrorAction SilentlyContinue
+    }
+}
+
+Ensure-FontPack -PackName 'Inter' -ZipUrl 'https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip' -Targets @{
+    'Inter-Regular.ttf'  = @('Inter-Regular.ttf', 'Inter_18pt-Regular.ttf')
+    'Inter-Medium.ttf'   = @('Inter-Medium.ttf', 'Inter_18pt-Medium.ttf')
+    'Inter-SemiBold.ttf' = @('Inter-SemiBold.ttf', 'Inter_18pt-SemiBold.ttf')
+    'Inter-Bold.ttf'     = @('Inter-Bold.ttf', 'Inter_18pt-Bold.ttf')
+}
+Ensure-FontPack -PackName 'HarmonyOS-SansSC' -ZipUrl 'https://developer.huawei.com/images/download/general/HarmonyOS-Sans.zip' -Targets @{
+    'HarmonyOS_SansSC_Regular.ttf' = @('HarmonyOS_SansSC_Regular.ttf', 'HarmonyOS_Sans_SC_Regular.ttf')
+    'HarmonyOS_SansSC_Medium.ttf'  = @('HarmonyOS_SansSC_Medium.ttf', 'HarmonyOS_Sans_SC_Medium.ttf')
+    'HarmonyOS_SansSC_Bold.ttf'    = @('HarmonyOS_SansSC_Bold.ttf', 'HarmonyOS_Sans_SC_Bold.ttf')
+}
+Ensure-FontPack -PackName 'JetBrainsMono' -ZipUrl 'https://github.com/JetBrains/JetBrainsMono/releases/download/v2.304/JetBrainsMono-2.304.zip' -Targets @{
+    'JetBrainsMono-Regular.ttf' = @('JetBrainsMono-Regular.ttf')
+    'JetBrainsMono-Medium.ttf'  = @('JetBrainsMono-Medium.ttf')
+    'JetBrainsMono-Bold.ttf'    = @('JetBrainsMono-Bold.ttf')
+}
+
 Write-Host "==> Staging $AppDir..."
 if (Test-Path $AppDir) { Remove-Item -LiteralPath $AppDir -Recurse -Force }
 New-Item -ItemType Directory -Path $AppDir -Force | Out-Null
+$StageFontsDir = Join-Path $AppDir 'fonts'
+New-Item -ItemType Directory -Path $StageFontsDir -Force | Out-Null
 Copy-Item -LiteralPath $BinPath -Destination (Join-Path $AppDir $ExeName)
 Copy-Item -LiteralPath $PSCommandPath -Destination (Join-Path $AppDir 'package-windows.ps1')
+Get-ChildItem -Path $FontsCacheDir -File -Filter '*.ttf' | ForEach-Object {
+    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $StageFontsDir $_.Name)
+}
 
 $ZipPath = Join-Path $DistDir "MITM-Desktop-$Version-windows-x64.zip"
 if (Test-Path $ZipPath) { Remove-Item -LiteralPath $ZipPath -Force }
@@ -111,7 +206,7 @@ Stop-RunningInstance $(if (Test-Path $installedExe) { $installedExe } else { Joi
 
 Write-Host "==> Installing to $InstallDir..."
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-Copy-Item -Path (Join-Path $AppDir '*') -Destination $InstallDir -Force
+Copy-Item -Path (Join-Path $AppDir '*') -Destination $InstallDir -Recurse -Force
 
 New-Shortcut $StartMenuLink $installedExe $InstallDir
 if (-not $NoDesktopShortcut) { New-Shortcut $DesktopLink $installedExe $InstallDir }

@@ -2,6 +2,7 @@
 
 mod client;
 mod clipboard;
+mod fonts;
 mod format;
 mod local_proxy;
 mod model;
@@ -77,6 +78,7 @@ fn main() {
     });
     app.run(move |cx: &mut App| {
         gpui_component::init(cx);
+        fonts::init(cx);
         shell::install_native_menus(cx);
 
         let initial_snapshot = shell::build_tray_snapshot(cx);
