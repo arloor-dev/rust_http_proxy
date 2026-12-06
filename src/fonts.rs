@@ -9,48 +9,67 @@ use gpui::TextRenderingMode;
 use gpui::{App, FontFallbacks, SharedString};
 use gpui_component::theme::Theme;
 
-const UI_LATIN_CANDIDATES: &[&str] = if cfg!(target_os = "windows") {
-    &["Inter", "Segoe UI Variable Text", "Segoe UI"]
-} else if cfg!(target_os = "macos") {
-    &[]
-} else {
-    &["Inter", "Noto Sans"]
-};
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FontPlatform {
+    Windows,
+    MacOs,
+    Other,
+}
+
+impl FontPlatform {
+    const fn current() -> Self {
+        if cfg!(target_os = "windows") {
+            Self::Windows
+        } else if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else {
+            Self::Other
+        }
+    }
+
+    const fn ui_latin_candidates(self) -> &'static [&'static str] {
+        match self {
+            Self::Windows => &["Inter", "Segoe UI Variable Text", "Segoe UI"],
+            Self::MacOs => &[],
+            Self::Other => &["Inter", "Noto Sans"],
+        }
+    }
+
+    const fn system_cjk_fallbacks(self) -> &'static [&'static str] {
+        match self {
+            Self::Windows => &[
+                "HarmonyOS Sans SC",
+                "HarmonyOS SansSC",
+                "鸿蒙黑体",
+                "PingFang SC",
+                "MiSans",
+                "Noto Sans SC",
+                "Source Han Sans SC",
+                "Microsoft YaHei UI",
+                "微软雅黑 UI",
+                "Microsoft YaHei",
+            ],
+            Self::MacOs => &[],
+            Self::Other => &[
+                "HarmonyOS Sans SC",
+                "Noto Sans CJK SC",
+                "Noto Sans SC",
+                "Source Han Sans SC",
+                "WenQuanYi Micro Hei",
+            ],
+        }
+    }
+
+    const fn mono_font_candidates(self) -> &'static [&'static str] {
+        match self {
+            Self::Windows => &["JetBrains Mono", "Cascadia Mono", "Cascadia Code", "Consolas"],
+            Self::MacOs => &["JetBrains Mono", "SF Mono", "Menlo", "Monaco"],
+            Self::Other => &["JetBrains Mono", "Noto Sans Mono", "DejaVu Sans Mono"],
+        }
+    }
+}
 
 const HARMONY_CJK_CANDIDATES: &[&str] = &["HarmonyOS Sans SC", "HarmonyOS SansSC", "鸿蒙黑体", "PingFang SC"];
-
-const SYSTEM_CJK_FALLBACKS: &[&str] = if cfg!(target_os = "windows") {
-    &[
-        "HarmonyOS Sans SC",
-        "HarmonyOS SansSC",
-        "鸿蒙黑体",
-        "PingFang SC",
-        "MiSans",
-        "Noto Sans SC",
-        "Source Han Sans SC",
-        "Microsoft YaHei UI",
-        "微软雅黑 UI",
-        "Microsoft YaHei",
-    ]
-} else if cfg!(target_os = "macos") {
-    &[]
-} else {
-    &[
-        "HarmonyOS Sans SC",
-        "Noto Sans CJK SC",
-        "Noto Sans SC",
-        "Source Han Sans SC",
-        "WenQuanYi Micro Hei",
-    ]
-};
-
-const MONO_FONT_CANDIDATES: &[&str] = if cfg!(target_os = "windows") {
-    &["JetBrains Mono", "Cascadia Mono", "Cascadia Code", "Consolas"]
-} else if cfg!(target_os = "macos") {
-    &["JetBrains Mono", "SF Mono", "Menlo", "Monaco"]
-} else {
-    &["JetBrains Mono", "Noto Sans Mono", "DejaVu Sans Mono"]
-};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ResolvedFonts {
@@ -77,7 +96,7 @@ pub fn init(cx: &mut App) {
         system_fonts.clone()
     };
 
-    let resolved = resolve_fonts(&system_fonts, &all_fonts, cfg!(target_os = "windows"));
+    let resolved = resolve_fonts(&system_fonts, &all_fonts, FontPlatform::current());
     let _ = UI_FONT_FALLBACKS.set(resolved.ui_fallbacks.clone());
 
     #[cfg(target_os = "windows")]
@@ -206,10 +225,10 @@ fn pick_fallbacks(candidates: &[&str], available: &[String]) -> Option<FontFallb
     }
 }
 
-fn resolve_fonts(system_fonts: &[String], all_fonts: &[String], is_windows: bool) -> ResolvedFonts {
-    let mono_family = pick_font(MONO_FONT_CANDIDATES, all_fonts);
+fn resolve_fonts(system_fonts: &[String], all_fonts: &[String], platform: FontPlatform) -> ResolvedFonts {
+    let mono_family = pick_font(platform.mono_font_candidates(), all_fonts);
 
-    if is_windows {
+    if platform == FontPlatform::Windows {
         // On Windows, GPUI DirectWrite looks up `FontFallbacks` only inside `system_font_collection`,
         // whereas primary `font_family` searches `custom_font_collection` (from `add_fonts`) first.
         // - If HarmonyOS Sans SC / PingFang SC is installed in the OS, use `Inter` + CJK fallback
@@ -219,8 +238,8 @@ fn resolve_fonts(system_fonts: &[String], all_fonts: &[String], is_windows: bool
         //   degrading Chinese to Microsoft YaHei.
         let system_has_preferred_cjk = pick_font(HARMONY_CJK_CANDIDATES, system_fonts).is_some();
         if system_has_preferred_cjk {
-            let ui_family = pick_font(UI_LATIN_CANDIDATES, all_fonts);
-            let ui_fallbacks = pick_fallbacks(SYSTEM_CJK_FALLBACKS, system_fonts);
+            let ui_family = pick_font(platform.ui_latin_candidates(), all_fonts);
+            let ui_fallbacks = pick_fallbacks(platform.system_cjk_fallbacks(), system_fonts);
             return ResolvedFonts {
                 ui_family,
                 mono_family,
@@ -248,7 +267,7 @@ fn resolve_fonts(system_fonts: &[String], all_fonts: &[String], is_windows: bool
             ],
             all_fonts,
         );
-        let ui_fallbacks = pick_fallbacks(SYSTEM_CJK_FALLBACKS, system_fonts);
+        let ui_fallbacks = pick_fallbacks(platform.system_cjk_fallbacks(), system_fonts);
         return ResolvedFonts {
             ui_family,
             mono_family,
@@ -256,8 +275,8 @@ fn resolve_fonts(system_fonts: &[String], all_fonts: &[String], is_windows: bool
         };
     }
 
-    let ui_family = pick_font(UI_LATIN_CANDIDATES, all_fonts);
-    let ui_fallbacks = pick_fallbacks(SYSTEM_CJK_FALLBACKS, all_fonts);
+    let ui_family = pick_font(platform.ui_latin_candidates(), all_fonts);
+    let ui_fallbacks = pick_fallbacks(platform.system_cjk_fallbacks(), all_fonts);
     ResolvedFonts {
         ui_family,
         mono_family,
@@ -277,7 +296,7 @@ mod tests {
     fn windows_with_system_harmony_uses_inter_plus_harmony_fallback() {
         let sys = s(&["Segoe UI", "Microsoft YaHei UI", "鸿蒙黑体", "Inter"]);
         let all = s(&["Segoe UI", "Microsoft YaHei UI", "鸿蒙黑体", "Inter", "JetBrains Mono"]);
-        let r = resolve_fonts(&sys, &all, true);
+        let r = resolve_fonts(&sys, &all, FontPlatform::Windows);
         assert_eq!(r.ui_family, Some("Inter".into()));
         assert_eq!(r.mono_family, Some("JetBrains Mono".into()));
         assert_eq!(r.ui_fallbacks, Some(FontFallbacks::from_fonts(s(&["鸿蒙黑体", "Microsoft YaHei UI"]))));
@@ -294,7 +313,7 @@ mod tests {
             "HarmonyOS Sans SC",
             "JetBrains Mono",
         ]);
-        let r = resolve_fonts(&sys, &all, true);
+        let r = resolve_fonts(&sys, &all, FontPlatform::Windows);
         assert_eq!(r.ui_family, Some("HarmonyOS Sans SC".into()));
         assert_eq!(r.mono_family, Some("JetBrains Mono".into()));
         assert_eq!(r.ui_fallbacks, Some(FontFallbacks::from_fonts(s(&["Microsoft YaHei UI"]))));
@@ -303,9 +322,18 @@ mod tests {
     #[test]
     fn windows_without_any_custom_fonts_falls_back_gracefully() {
         let sys = s(&["Segoe UI", "Microsoft YaHei UI", "Consolas"]);
-        let r = resolve_fonts(&sys, &sys, true);
+        let r = resolve_fonts(&sys, &sys, FontPlatform::Windows);
         assert_eq!(r.ui_family, Some("Segoe UI".into()));
         assert_eq!(r.mono_family, Some("Consolas".into()));
         assert_eq!(r.ui_fallbacks, Some(FontFallbacks::from_fonts(s(&["Microsoft YaHei UI"]))));
+    }
+
+    #[test]
+    fn macos_keeps_native_ui_font_and_picks_macos_mono() {
+        let sys = s(&["Inter", "PingFang SC", "SF Mono", "Menlo"]);
+        let r = resolve_fonts(&sys, &sys, FontPlatform::MacOs);
+        assert_eq!(r.ui_family, None);
+        assert_eq!(r.mono_family, Some("SF Mono".into()));
+        assert_eq!(r.ui_fallbacks, None);
     }
 }
