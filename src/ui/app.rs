@@ -7,8 +7,8 @@ use std::time::Duration;
 use gpui::{
     AccessibleAction, AppContext as _, Context, Entity, FocusHandle, Focusable, ImageSource, InteractiveElement as _,
     IntoElement, KeyDownEvent, ParentElement as _, Pixels, Rems, Render, RenderImage, Role, ScrollEvent, SharedString,
-    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Toggled, UniformListScrollHandle, Window,
-    div, img, prelude::FluentBuilder as _, px, uniform_list,
+    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Toggled, UniformListScrollHandle,
+    Window, div, img, prelude::FluentBuilder as _, px, uniform_list,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::Disableable as _;
@@ -42,7 +42,10 @@ use crate::ui::recent_requests::{RecentRequestsEvent, RecentRequestsView};
 use crate::ui::replay_modal::{ReplayModalEvent, ReplayModalView};
 use crate::ui::scaled::{rpx, scaled};
 use crate::ui::stub_rules::{StubRulesEvent, StubRulesView};
-use crate::ui::{a11y_heading, a11y_text, badge_pill, capture_state_badge, method_badge, status_badge, status_colors};
+use crate::ui::{
+    a11y_heading, a11y_text, badge_pill, capture_state_badge, decode_image_in_background, method_badge,
+    render_image_full_from_base64, status_badge, status_colors,
+};
 use crate::updater::{self, UpdateStatus};
 use crate::url_groups::filter_url_groups;
 use crate::version;
@@ -86,10 +89,14 @@ fn detail_width_range(window: &Window, font_factor: f32) -> Range<Pixels> {
 }
 
 struct LightboxState {
-    image: Arc<RenderImage>,
+    placeholder: Option<Arc<RenderImage>>,
+    full_image: Option<Arc<RenderImage>>,
+    loading_full: bool,
     width: u32,
     height: u32,
     zoom: f32,
+    decode_seq: u64,
+    _decode_task: Task<()>,
 }
 
 enum ActiveModal {
@@ -187,6 +194,7 @@ pub struct MitmDesktopApp {
     // Overlays
     modal: Option<ActiveModal>,
     lightbox: Option<LightboxState>,
+    lightbox_seq: u64,
     _subs: Vec<Subscription>,
 }
 
@@ -303,14 +311,22 @@ impl MitmDesktopApp {
             DetailEvent::CreateStub(rec) => this.open_stub_modal(Some(rec.clone()), window, cx),
             DetailEvent::Replay(rec) => this.open_replay_modal(rec.clone(), window, cx),
             DetailEvent::ExportText(rec) => this.export_record_text(rec.clone(), cx),
-            DetailEvent::ZoomImage { image, width, height } => {
-                this.lightbox = Some(LightboxState {
-                    image: image.clone(),
-                    width: *width,
-                    height: *height,
-                    zoom: 1.0,
-                });
-                cx.notify();
+            DetailEvent::ZoomImage {
+                raw_base64,
+                placeholder,
+                width,
+                height,
+            } => this.open_lightbox(raw_base64.clone(), placeholder.clone(), *width, *height, window, cx),
+            DetailEvent::PreviewReleased(id) => {
+                // An evicted preview must not be painted again by a borrowing lightbox.
+                if this
+                    .lightbox
+                    .as_ref()
+                    .and_then(|lb| lb.placeholder.as_ref())
+                    .is_some_and(|image| image.id == *id)
+                {
+                    this.close_lightbox(window, cx);
+                }
             }
             DetailEvent::Toast(msg) => this.show_toast(msg.clone(), cx),
             DetailEvent::Error(err) => {
@@ -319,6 +335,12 @@ impl MitmDesktopApp {
             }
         }));
 
+        cx.on_release(|this, cx| {
+            if let Some(image) = this.lightbox.take().and_then(|lb| lb.full_image) {
+                cx.drop_image(image, None);
+            }
+        })
+        .detach();
         let mut app = Self {
             focus_handle: cx.focus_handle(),
             config,
@@ -376,6 +398,7 @@ impl MitmDesktopApp {
             records_scroll: UniformListScrollHandle::new(),
             modal: None,
             lightbox: None,
+            lightbox_seq: 0,
             _subs: subs,
         };
 
@@ -933,12 +956,13 @@ impl MitmDesktopApp {
         let Some(client) = self.client.clone() else {
             return;
         };
+        self.close_lightbox(window, cx);
         let summary = self.records.iter().find(|r| r.id == id).cloned();
         self.active_record_id = Some(id.clone());
         self.show_detail = true;
         self.detail_req_seq += 1;
         let seq = self.detail_req_seq;
-        self.detail_view.update(cx, |v, cx| v.set_loading(summary, cx));
+        self.detail_view.update(cx, |v, cx| v.set_loading(summary, window, cx));
         cx.notify();
 
         let window_handle = window.window_handle();
@@ -956,7 +980,7 @@ impl MitmDesktopApp {
                         }
                         Ok(Err(err)) | Err(err) => {
                             this.error = Some(err.to_string());
-                            this.detail_view.update(cx, |v, cx| v.set_loading(None, cx));
+                            this.detail_view.update(cx, |v, cx| v.set_loading(None, window, cx));
                         }
                     }
                     cx.notify();
@@ -994,6 +1018,7 @@ impl MitmDesktopApp {
     }
 
     fn close_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_lightbox(window, cx);
         self.detail_req_seq += 1;
         self.active_record_id = None;
         self.show_detail = false;
@@ -1615,8 +1640,7 @@ impl Render for MitmDesktopApp {
                 let ks = &ev.keystroke;
                 if ks.key == "escape" {
                     if this.lightbox.is_some() {
-                        this.lightbox = None;
-                        cx.notify();
+                        this.close_lightbox(window, cx);
                         return;
                     }
                     if this.modal.is_some() {
@@ -3574,10 +3598,60 @@ impl MitmDesktopApp {
             .into_any_element()
     }
 
+    fn open_lightbox(
+        &mut self, raw_base64: String, placeholder: Option<Arc<RenderImage>>, width: u32, height: u32,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        self.close_lightbox(window, cx);
+        let seq = self.lightbox_seq;
+        let task = cx.spawn(async move |this, cx| {
+            let result = decode_image_in_background(raw_base64, render_image_full_from_base64).await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(lb) = this.lightbox.as_mut().filter(|lb| lb.decode_seq == seq) else {
+                    return;
+                };
+                lb.loading_full = false;
+                match result {
+                    Ok(decoded) => {
+                        lb.full_image = Some(decoded.image);
+                        lb.width = decoded.render_width;
+                        lb.height = decoded.render_height;
+                        lb.placeholder = None;
+                    }
+                    Err(err) => this.error = Some(format!("解码原图失败：{err}")),
+                }
+                cx.notify();
+            });
+        });
+        self.lightbox = Some(LightboxState {
+            placeholder,
+            full_image: None,
+            loading_full: true,
+            width,
+            height,
+            zoom: 1.0,
+            decode_seq: seq,
+            _decode_task: task,
+        });
+        self.focus_root(window, cx);
+        cx.notify();
+    }
+
+    fn close_lightbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.lightbox_seq += 1;
+        if let Some(lb) = self.lightbox.take() {
+            if let Some(image) = lb.full_image {
+                cx.drop_image(image, Some(window));
+            }
+            cx.notify();
+        }
+    }
+
     fn render_lightbox(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let lb = self.lightbox.as_ref()?;
         let theme = cx.theme();
         let display_w = (lb.width as f32 * lb.zoom).max(40.0);
+        let image = lb.full_image.as_ref().or(lb.placeholder.as_ref());
 
         Some(
             div()
@@ -3663,7 +3737,26 @@ impl MitmDesktopApp {
                                 .child(div().text_xs().text_color(theme.muted_foreground).child(a11y_text(
                                     "lb-meta",
                                     format!("{} × {} · 滚轮缩放 · 点击空白或 Esc 关闭", lb.width, lb.height),
-                                ))),
+                                )))
+                                .when(lb.loading_full, |d| {
+                                    d.child(
+                                        div()
+                                            .id("lb-loading")
+                                            .role(Role::Status)
+                                            .text_xs()
+                                            .child(a11y_text("lb-loading-text", "正在解码原图…")),
+                                    )
+                                })
+                                .when(!lb.loading_full && lb.full_image.is_none(), |d| {
+                                    d.child(
+                                        div()
+                                            .id("lb-error")
+                                            .role(Role::Alert)
+                                            .text_xs()
+                                            .text_color(theme.danger)
+                                            .child(a11y_text("lb-error-text", "解码原图失败")),
+                                    )
+                                }),
                         )
                         .child(
                             Button::new("lb-close")
@@ -3671,9 +3764,8 @@ impl MitmDesktopApp {
                                 .ghost()
                                 .label("×")
                                 .accessibility_label("关闭图片预览")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.lightbox = None;
-                                    cx.notify();
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_lightbox(window, cx);
                                 })),
                         ),
                 )
@@ -3685,20 +3777,21 @@ impl MitmDesktopApp {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.lightbox = None;
-                            cx.notify();
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_lightbox(window, cx);
                         }))
-                        .child(
-                            div()
-                                .id("lb-image")
-                                .role(Role::Image)
-                                .aria_label(format!("预览图片 {} × {}", lb.width, lb.height))
-                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .child(img(ImageSource::Render(lb.image.clone())).w(px(display_w))),
-                        ),
+                        .when_some(image, |d, image| {
+                            d.child(
+                                div()
+                                    .id("lb-image")
+                                    .role(Role::Image)
+                                    .aria_label(format!("预览图片 {} × {}", lb.width, lb.height))
+                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(img(ImageSource::Render(image.clone())).w(px(display_w))),
+                            )
+                        }),
                 )
                 .into_any_element(),
         )

@@ -216,14 +216,141 @@ pub fn pref_switch_row(
         )
 }
 
-/// Decode a base64 image string into a GPUI `RenderImage` (converting RGBA -> BGRA for Metal/GPUI).
-pub fn render_image_from_base64(raw_base64: &str) -> anyhow::Result<(Arc<RenderImage>, u32, u32)> {
-    let mut rgba = crate::clipboard::decode_base64_image(raw_base64)?;
-    let (w, h) = rgba.dimensions();
-    // GPUI RenderImage expects BGRA pixel order.
-    for pixel in rgba.pixels_mut() {
-        pixel.0.swap(0, 2);
+const DETAIL_IMAGE_PREVIEW_MAX_EDGE: u32 = 960;
+
+// Both image views can be loading at once. Bound the number of full-size CPU decodes.
+static IMAGE_DECODE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+struct DecodedRenderImage {
+    image: Arc<RenderImage>,
+    orig_width: u32,
+    orig_height: u32,
+    render_width: u32,
+    render_height: u32,
+}
+
+impl DecodedRenderImage {
+    fn new(mut rgba: image::RgbaImage, (orig_width, orig_height): (u32, u32)) -> Self {
+        let (render_width, render_height) = rgba.dimensions();
+        // GPUI RenderImage expects BGRA pixel order.
+        for pixel in rgba.pixels_mut() {
+            pixel.0.swap(0, 2);
+        }
+        Self {
+            image: Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])),
+            orig_width,
+            orig_height,
+            render_width,
+            render_height,
+        }
     }
-    let frame = image::Frame::new(rgba);
-    Ok((Arc::new(RenderImage::new(vec![frame])), w, h))
+}
+
+fn render_image_thumbnail_from_base64(raw_base64: &str) -> anyhow::Result<DecodedRenderImage> {
+    let mut decoded = crate::clipboard::decode_base64_image(raw_base64)?;
+    let dimensions = (decoded.width(), decoded.height());
+    if dimensions.0.max(dimensions.1) > DETAIL_IMAGE_PREVIEW_MAX_EDGE {
+        decoded = decoded.resize(
+            DETAIL_IMAGE_PREVIEW_MAX_EDGE,
+            DETAIL_IMAGE_PREVIEW_MAX_EDGE,
+            image::imageops::FilterType::Triangle,
+        );
+    }
+    Ok(DecodedRenderImage::new(decoded.into_rgba8(), dimensions))
+}
+
+fn render_image_full_from_base64(raw_base64: &str) -> anyhow::Result<DecodedRenderImage> {
+    let rgba = crate::clipboard::decode_base64_image(raw_base64)?.into_rgba8();
+    let dimensions = rgba.dimensions();
+    Ok(DecodedRenderImage::new(rgba, dimensions))
+}
+
+async fn decode_image_in_background(
+    raw_base64: String, decode: fn(&str) -> anyhow::Result<DecodedRenderImage>,
+) -> anyhow::Result<DecodedRenderImage> {
+    // Keep the queue in the GPUI task so closing the view cancels queued work.
+    let permit = IMAGE_DECODE_SLOTS.acquire().await?;
+    crate::runtime::spawn(async move {
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            decode(&raw_base64)
+        })
+        .await?
+    })
+    .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine as _;
+    use image::{
+        ExtendedColorType, ImageEncoder as _, Rgb, RgbImage, Rgba, RgbaImage,
+        codecs::{jpeg::JpegEncoder, png::PngEncoder},
+    };
+
+    fn base64_png(width: u32, height: u32) -> String {
+        let pixels = RgbaImage::from_pixel(width, height, Rgba([11, 22, 33, 255]));
+        let mut bytes = Vec::new();
+        PngEncoder::new(&mut bytes)
+            .write_image(pixels.as_raw(), width, height, ExtendedColorType::Rgba8)
+            .unwrap();
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    #[test]
+    fn thumbnail_scales_long_edge_and_keeps_original_dimensions() {
+        let thumbnail = render_image_thumbnail_from_base64(&base64_png(1200, 600)).unwrap();
+        assert_eq!((thumbnail.orig_width, thumbnail.orig_height), (1200, 600));
+        assert_eq!((thumbnail.render_width, thumbnail.render_height), (960, 480));
+        assert_eq!(thumbnail.image.size(0), gpui::size(960.into(), 480.into()));
+    }
+
+    #[test]
+    fn thumbnail_does_not_upscale_small_images_and_converts_to_bgra() {
+        let thumbnail = render_image_thumbnail_from_base64(&base64_png(12, 8)).unwrap();
+        assert_eq!((thumbnail.orig_width, thumbnail.orig_height), (12, 8));
+        assert_eq!((thumbnail.render_width, thumbnail.render_height), (12, 8));
+        assert_eq!(&thumbnail.image.as_bytes(0).unwrap()[..4], &[33, 22, 11, 255]);
+    }
+
+    #[test]
+    fn full_image_keeps_native_resolution() {
+        let full = render_image_full_from_base64(&base64_png(200, 1100)).unwrap();
+        assert_eq!((full.orig_width, full.orig_height), (200, 1100));
+        assert_eq!((full.render_width, full.render_height), (200, 1100));
+        assert_eq!(full.image.size(0), gpui::size(200.into(), 1100.into()));
+    }
+
+    #[test]
+    fn applies_exif_rotation_to_pixels_and_dimensions() {
+        let pixels = RgbImage::from_fn(64, 32, |x, _| if x < 32 { Rgb([255, 0, 0]) } else { Rgb([0, 0, 255]) });
+        let mut jpeg = Vec::new();
+        let mut encoder = JpegEncoder::new_with_quality(&mut jpeg, 90);
+        // Little-endian TIFF header and a single orientation tag (6 = 90° clockwise).
+        encoder
+            .set_exif_metadata(
+                b"II\x2a\x00\x08\x00\x00\x00\x01\x00\x12\x01\x03\x00\x01\x00\x00\x00\x06\x00\x00\x00\x00\x00\x00\x00"
+                    .to_vec(),
+            )
+            .unwrap();
+        encoder.encode_image(&pixels).unwrap();
+        let base64 = base64::engine::general_purpose::STANDARD.encode(jpeg);
+
+        let clipboard_image = crate::clipboard::decode_base64_image(&base64).unwrap().into_rgba8();
+        assert_eq!(clipboard_image.dimensions(), (32, 64));
+        assert!(clipboard_image.get_pixel(0, 0)[0] > 240);
+        assert!(clipboard_image.get_pixel(0, 63)[2] > 240);
+
+        for decoded in [
+            render_image_thumbnail_from_base64(&base64).unwrap(),
+            render_image_full_from_base64(&base64).unwrap(),
+        ] {
+            assert_eq!((decoded.orig_width, decoded.orig_height), (32, 64));
+            assert_eq!((decoded.render_width, decoded.render_height), (32, 64));
+            let bgra = decoded.image.as_bytes(0).unwrap();
+            assert!(bgra[2] > 240);
+            assert!(bgra[63 * 32 * 4] > 240);
+        }
+    }
 }

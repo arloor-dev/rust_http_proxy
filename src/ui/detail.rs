@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use gpui::{
-    AppContext as _, Context, Entity, EventEmitter, ImageSource, InteractiveElement as _, IntoElement,
+    AppContext as _, Context, Entity, EventEmitter, ImageId, ImageSource, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, Render, RenderImage, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, div, img, point, prelude::FluentBuilder as _, px,
+    Styled as _, Subscription, Task, Window, div, img, point, prelude::FluentBuilder as _, px,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::Disableable as _;
@@ -24,7 +25,8 @@ use crate::sse::{
 };
 use crate::ui::scaled::{mono_text_size, rpx};
 use crate::ui::{
-    a11y_heading, a11y_text, badge_pill, capture_state_badge, method_badge, render_image_from_base64, status_badge,
+    DecodedRenderImage, a11y_heading, a11y_text, badge_pill, capture_state_badge, decode_image_in_background,
+    method_badge, render_image_thumbnail_from_base64, status_badge,
 };
 
 /// How close to the end the detail pane must be to count as "scrolled to the bottom".
@@ -43,12 +45,48 @@ pub enum DetailEvent {
     Replay(RecordDetail),
     ExportText(RecordDetail),
     ZoomImage {
-        image: Arc<RenderImage>,
+        raw_base64: String,
+        placeholder: Option<Arc<RenderImage>>,
         width: u32,
         height: u32,
     },
+    PreviewReleased(ImageId),
     Toast(String),
     Error(String),
+}
+
+#[derive(PartialEq, Eq)]
+struct BodyKey {
+    record_id: String,
+    tab: DetailTab,
+    len: usize,
+    hash: u64,
+}
+
+impl BodyKey {
+    fn new(detail: &RecordDetail, tab: DetailTab, raw_body: &str) -> Self {
+        let mut hasher = DefaultHasher::new();
+        raw_body.hash(&mut hasher);
+        Self {
+            record_id: detail.summary.id.clone(),
+            tab,
+            len: raw_body.len(),
+            hash: hasher.finish(),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct ImageKey {
+    body: BodyKey,
+    media: String,
+}
+
+enum PreviewImage {
+    None,
+    Loading { key: ImageKey, _task: Task<()> },
+    Loaded { key: ImageKey, decoded: DecodedRenderImage },
+    Failed { key: ImageKey },
 }
 
 pub struct DetailView {
@@ -60,9 +98,10 @@ pub struct DetailView {
     headers_collapsed: bool,
     header_filter: Entity<InputState>,
     body_editor: Entity<EditorState>,
-    // Track cached image decoding so we don't re-decode on every render frame.
-    cached_image_key: String,
-    cached_image: Option<(Arc<RenderImage>, u32, u32)>,
+    body_editor_key: Option<(BodyKey, bool)>,
+    preview_image: PreviewImage,
+    image_decode_seq: u64,
+    event_stream: bool,
     // SSE frame expand/show-all state per frame index.
     sse_expanded: HashMap<usize, bool>,
     sse_show_all: HashSet<usize>,
@@ -92,6 +131,13 @@ impl DetailView {
                 cx.notify();
             }
         });
+        cx.on_release(|this, cx| {
+            if let PreviewImage::Loaded { decoded, .. } = std::mem::replace(&mut this.preview_image, PreviewImage::None)
+            {
+                cx.drop_image(decoded.image, None);
+            }
+        })
+        .detach();
         Self {
             detail: None,
             loading_summary: None,
@@ -101,8 +147,10 @@ impl DetailView {
             headers_collapsed: false,
             header_filter,
             body_editor,
-            cached_image_key: String::new(),
-            cached_image: None,
+            body_editor_key: None,
+            preview_image: PreviewImage::None,
+            image_decode_seq: 0,
+            event_stream: false,
             sse_expanded: HashMap::new(),
             sse_show_all: HashSet::new(),
             scroll_handle: ScrollHandle::new(),
@@ -121,8 +169,20 @@ impl DetailView {
         }
     }
 
-    pub fn set_loading(&mut self, summary: Option<RecordSummary>, cx: &mut Context<Self>) {
+    pub fn set_loading(&mut self, summary: Option<RecordSummary>, window: &mut Window, cx: &mut Context<Self>) {
         self.remember_bottom_stick();
+        if let Some(summary) = &summary {
+            if self
+                .detail
+                .as_ref()
+                .is_none_or(|detail| detail.summary.id != summary.id)
+            {
+                self.clear_cached_image(window, cx);
+                self.clear_body_editor(window, cx);
+            }
+        } else {
+            self.sync_body_view(window, cx);
+        }
         self.loading_summary = summary;
         cx.notify();
     }
@@ -147,19 +207,50 @@ impl DetailView {
         cx.notify();
     }
 
-    fn sync_body_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(detail) = &self.detail else {
-            self.cached_image_key.clear();
-            self.cached_image = None;
-            self.body_editor.update(cx, |ed, cx| ed.set_value("", window, cx));
-            return;
-        };
-        let is_req = self.tab == DetailTab::Request;
-        let raw_body = if is_req {
+    fn raw_body<'a>(&self, detail: &'a RecordDetail) -> &'a str {
+        if self.tab == DetailTab::Request {
             &detail.request_body
         } else {
             &detail.response_body
+        }
+    }
+
+    fn headers<'a>(&self, detail: &'a RecordDetail) -> &'a [(String, String)] {
+        if self.tab == DetailTab::Request {
+            &detail.request_headers
+        } else {
+            &detail.response_headers
+        }
+    }
+
+    fn clear_cached_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = std::mem::replace(&mut self.preview_image, PreviewImage::None);
+        if !matches!(previous, PreviewImage::None) {
+            self.image_decode_seq += 1;
+        }
+        if let PreviewImage::Loaded { decoded, .. } = previous {
+            let id = decoded.image.id;
+            cx.drop_image(decoded.image, Some(window));
+            cx.emit(DetailEvent::PreviewReleased(id));
+        }
+    }
+
+    fn clear_body_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.body_editor_key = None;
+        if self.body_editor.read(cx).text().len() > 0 {
+            self.body_editor.update(cx, |ed, cx| ed.set_value("", window, cx));
+        }
+    }
+
+    fn sync_body_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(detail) = &self.detail else {
+            self.clear_cached_image(window, cx);
+            self.clear_body_editor(window, cx);
+            self.event_stream = false;
+            return;
         };
+        let is_req = self.tab == DetailTab::Request;
+        let raw_body = self.raw_body(detail);
         let image_media = if is_req {
             detail.request_body_image.as_deref()
         } else {
@@ -175,14 +266,68 @@ impl DetailView {
             && !raw_body.is_empty()
             && !truncated
         {
-            let key = format!("{}:{:?}:{}:{}", detail.summary.id, self.tab, media, raw_body.len());
-            if self.cached_image_key != key {
-                self.cached_image_key = key;
-                self.cached_image = render_image_from_base64(raw_body).ok();
+            let key = ImageKey {
+                body: BodyKey::new(detail, self.tab, raw_body),
+                media: media.to_owned(),
+            };
+            let current_key = match &self.preview_image {
+                PreviewImage::Loading { key, .. } | PreviewImage::Loaded { key, .. } | PreviewImage::Failed { key } => {
+                    Some(key)
+                }
+                PreviewImage::None => None,
+            };
+            self.event_stream = false;
+            if current_key != Some(&key) {
+                let raw_base64 = raw_body.to_owned();
+                self.clear_cached_image(window, cx);
+                let seq = self.image_decode_seq;
+                let window_handle = window.window_handle();
+                let task = cx.spawn(async move |this, cx| {
+                    let result = decode_image_in_background(raw_base64, render_image_thumbnail_from_base64).await;
+                    let _ = window_handle.update(cx, |_, window, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            if this.image_decode_seq != seq {
+                                return;
+                            }
+                            let PreviewImage::Loading { key, .. } =
+                                std::mem::replace(&mut this.preview_image, PreviewImage::None)
+                            else {
+                                return;
+                            };
+                            this.preview_image = match result {
+                                Ok(decoded) => PreviewImage::Loaded { key, decoded },
+                                Err(_) => PreviewImage::Failed { key },
+                            };
+                            if matches!(this.preview_image, PreviewImage::Failed { .. }) {
+                                this.sync_body_editor(window, cx);
+                            }
+                            cx.notify();
+                        });
+                    });
+                });
+                self.preview_image = PreviewImage::Loading { key, _task: task };
             }
         } else {
-            self.cached_image_key.clear();
-            self.cached_image = None;
+            self.event_stream = !is_req && is_event_stream(self.headers(detail), raw_body);
+            self.clear_cached_image(window, cx);
+        }
+
+        let is_image_mode = matches!(self.preview_image, PreviewImage::Loading { .. } | PreviewImage::Loaded { .. });
+        if is_image_mode || (self.event_stream && self.pretty) {
+            self.clear_body_editor(window, cx);
+        } else {
+            self.sync_body_editor(window, cx);
+        }
+    }
+
+    fn sync_body_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(detail) = &self.detail else {
+            return;
+        };
+        let raw_body = self.raw_body(detail);
+        let key = (BodyKey::new(detail, self.tab, raw_body), self.pretty);
+        if self.body_editor_key.as_ref() == Some(&key) {
+            return;
         }
 
         let display_text = if raw_body.is_empty() {
@@ -190,13 +335,11 @@ impl DetailView {
         } else if self.pretty {
             pretty_body(raw_body)
         } else {
-            raw_body.clone()
+            raw_body.to_owned()
         };
-        let wrap = self.wrap_body;
-        self.body_editor.update(cx, |ed, cx| {
-            ed.set_soft_wrap(wrap, window, cx);
-            ed.set_value(display_text, window, cx);
-        });
+        self.body_editor_key = Some(key);
+        self.body_editor
+            .update(cx, |ed, cx| ed.set_value(display_text, window, cx));
     }
 
     fn set_tab(&mut self, tab: DetailTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -274,16 +417,12 @@ impl Render for DetailView {
                 .into_any_element();
         }
 
-        let Some(detail) = self.detail.clone() else {
+        let Some(detail) = &self.detail else {
             return div().size_full().into_any_element();
         };
 
         let is_req = self.tab == DetailTab::Request;
-        let headers = if is_req {
-            &detail.request_headers
-        } else {
-            &detail.response_headers
-        };
+        let headers = self.headers(detail);
         let edits = detail
             .stub
             .as_ref()
@@ -295,11 +434,7 @@ impl Render for DetailView {
                 }
             })
             .unwrap_or(&[]);
-        let raw_body = if is_req {
-            &detail.request_body
-        } else {
-            &detail.response_body
-        };
+        let raw_body = self.raw_body(detail);
         let body_bytes = if is_req {
             detail.request_body_bytes
         } else {
@@ -320,8 +455,9 @@ impl Render for DetailView {
         } else {
             detail.response_body_image.as_deref()
         };
-        let has_image = self.cached_image.is_some();
-        let event_stream = !is_req && is_event_stream(headers, raw_body);
+        let loading_image = matches!(self.preview_image, PreviewImage::Loading { .. });
+        let is_image_mode = loading_image || matches!(self.preview_image, PreviewImage::Loaded { .. });
+        let event_stream = self.event_stream;
 
         let header_query = self.header_filter.read(cx).value().trim().to_ascii_lowercase();
         let visible_headers: Vec<(usize, &(String, String))> = headers
@@ -335,19 +471,6 @@ impl Render for DetailView {
             .collect();
 
         let url = detail.full_url();
-        let stub_detail = detail.clone();
-        let replay_detail = detail.clone();
-        let export_detail = detail.clone();
-        let curl_detail = detail.clone();
-        let resp_detail = detail.clone();
-        let url_copy = url.clone();
-        let all_headers_copy = format_headers(headers);
-        let body_copy_text = if self.pretty {
-            pretty_body(raw_body)
-        } else {
-            raw_body.clone()
-        };
-        let raw_image_copy = raw_body.clone();
 
         let status_summary = format!(
             "{} · {} · {}",
@@ -541,8 +664,10 @@ impl Render for DetailView {
                                                     .primary()
                                                     .label("✦ 创建 Stub")
                                                     .accessibility_label("基于此请求创建 Stub 规则")
-                                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                                        cx.emit(DetailEvent::CreateStub(stub_detail.clone()));
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if let Some(detail) = &this.detail {
+                                                            cx.emit(DetailEvent::CreateStub(detail.clone()));
+                                                        }
                                                     })),
                                             )
                                             .child(
@@ -551,8 +676,10 @@ impl Render for DetailView {
                                                     .outline()
                                                     .label("▶ 重放")
                                                     .accessibility_label("重放此请求")
-                                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                                        cx.emit(DetailEvent::Replay(replay_detail.clone()));
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if let Some(detail) = &this.detail {
+                                                            cx.emit(DetailEvent::Replay(detail.clone()));
+                                                        }
                                                     })),
                                             )
                                             .child(
@@ -560,8 +687,10 @@ impl Render for DetailView {
                                                     .xsmall()
                                                     .ghost()
                                                     .label("复制 URL")
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.copy_text(&url_copy, "URL", cx);
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if let Some(detail) = &this.detail {
+                                                            this.copy_text(&detail.full_url(), "URL", cx);
+                                                        }
                                                     })),
                                             )
                                             .child(
@@ -569,8 +698,10 @@ impl Render for DetailView {
                                                     .xsmall()
                                                     .ghost()
                                                     .label("复制 cURL")
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.copy_text(&to_curl(&curl_detail), "cURL", cx);
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if let Some(detail) = &this.detail {
+                                                            this.copy_text(&to_curl(detail), "cURL", cx);
+                                                        }
                                                     })),
                                             )
                                             .child(
@@ -578,14 +709,18 @@ impl Render for DetailView {
                                                     .xsmall()
                                                     .ghost()
                                                     .label("复制响应")
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.copy_text(&to_http_response(&resp_detail), "响应", cx);
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if let Some(detail) = &this.detail {
+                                                            this.copy_text(&to_http_response(detail), "响应", cx);
+                                                        }
                                                     })),
                                             )
                                             .child(
                                                 Button::new("det-export").xsmall().ghost().label("导出文本").on_click(
-                                                    cx.listener(move |_, _, _, cx| {
-                                                        cx.emit(DetailEvent::ExportText(export_detail.clone()));
+                                                    cx.listener(|this, _, _, cx| {
+                                                        if let Some(detail) = &this.detail {
+                                                            cx.emit(DetailEvent::ExportText(detail.clone()));
+                                                        }
                                                     }),
                                                 ),
                                             ),
@@ -739,8 +874,14 @@ impl Render for DetailView {
                                                             .disabled(headers.is_empty())
                                                             .label("复制")
                                                             .accessibility_label("复制全部 Headers")
-                                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                                this.copy_text(&all_headers_copy, "Headers", cx);
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                if let Some(detail) = &this.detail {
+                                                                    this.copy_text(
+                                                                        &format_headers(this.headers(detail)),
+                                                                        "Headers",
+                                                                        cx,
+                                                                    );
+                                                                }
                                                             })),
                                                     ),
                                             ),
@@ -796,9 +937,6 @@ impl Render for DetailView {
                                                             && add_count > 0)
                                                         || (add_count > 0 && remaining_same <= add_count);
                                                     let sensitive = is_sensitive_header(name);
-                                                    let kv_copy = format!("{name}\n{value}");
-                                                    let name_label = name.clone();
-
                                                     div()
                                                         .id(SharedString::from(format!("det-hdr-row-{index}")))
                                                         .role(Role::ListItem)
@@ -849,7 +987,16 @@ impl Render for DetailView {
                                                                 .label("复制")
                                                                 .accessibility_label(format!("复制 Header {name}"))
                                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                                    this.copy_text(&kv_copy, &name_label, cx);
+                                                                    if let Some(detail) = &this.detail
+                                                                        && let Some((name, value)) =
+                                                                            this.headers(detail).get(index)
+                                                                    {
+                                                                        this.copy_text(
+                                                                            &format!("{name}\n{value}"),
+                                                                            name,
+                                                                            cx,
+                                                                        );
+                                                                    }
                                                                 })),
                                                         )
                                                 })),
@@ -887,7 +1034,7 @@ impl Render for DetailView {
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(4.))
-                                                    .when(!has_image && !(event_stream && self.pretty), |d| {
+                                                    .when(!is_image_mode && !(event_stream && self.pretty), |d| {
                                                         d.child(
                                                             Button::new("det-wrap")
                                                                 .xsmall()
@@ -898,12 +1045,14 @@ impl Render for DetailView {
                                                                 .accessibility_label("自动换行")
                                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                                     this.wrap_body = !this.wrap_body;
-                                                                    this.sync_body_view(window, cx);
+                                                                    this.body_editor.update(cx, |ed, cx| {
+                                                                        ed.set_soft_wrap(this.wrap_body, window, cx);
+                                                                    });
                                                                     cx.notify();
                                                                 })),
                                                         )
                                                     })
-                                                    .when(!has_image, |d| {
+                                                    .when(!is_image_mode, |d| {
                                                         d.child(
                                                             Button::new("det-pretty")
                                                                 .xsmall()
@@ -922,31 +1071,49 @@ impl Render for DetailView {
                                                                 })),
                                                         )
                                                     })
-                                                    .child(if has_image {
-                                                        Button::new("det-copy-img")
-                                                            .xsmall()
-                                                            .ghost()
-                                                            .label("复制图片")
-                                                            .on_click(cx.listener(move |_, _, _, cx| {
-                                                                match copy_base64_image_to_clipboard(&raw_image_copy) {
-                                                                    Ok(()) => cx.emit(DetailEvent::Toast(
-                                                                        "图片已复制到剪贴板".to_owned(),
-                                                                    )),
-                                                                    Err(err) => {
-                                                                        cx.emit(DetailEvent::Error(err.to_string()))
+                                                    .when(!loading_image, |d| {
+                                                        d.child(if is_image_mode {
+                                                            Button::new("det-copy-img")
+                                                                .xsmall()
+                                                                .ghost()
+                                                                .label("复制图片")
+                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                    let Some(detail) = &this.detail else {
+                                                                        return;
+                                                                    };
+                                                                    match copy_base64_image_to_clipboard(
+                                                                        this.raw_body(detail),
+                                                                    ) {
+                                                                        Ok(()) => cx.emit(DetailEvent::Toast(
+                                                                            "图片已复制到剪贴板".to_owned(),
+                                                                        )),
+                                                                        Err(err) => {
+                                                                            cx.emit(DetailEvent::Error(err.to_string()))
+                                                                        }
                                                                     }
-                                                                }
-                                                            }))
-                                                    } else {
-                                                        Button::new("det-copy-body")
-                                                            .xsmall()
-                                                            .ghost()
-                                                            .disabled(raw_body.is_empty())
-                                                            .label("复制")
-                                                            .accessibility_label("复制 Body 内容")
-                                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                                this.copy_text(&body_copy_text, "Body", cx);
-                                                            }))
+                                                                }))
+                                                        } else {
+                                                            Button::new("det-copy-body")
+                                                                .xsmall()
+                                                                .ghost()
+                                                                .disabled(raw_body.is_empty())
+                                                                .label("复制")
+                                                                .accessibility_label("复制 Body 内容")
+                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                    if let Some(detail) = &this.detail {
+                                                                        let raw_body = this.raw_body(detail);
+                                                                        if this.pretty {
+                                                                            this.copy_text(
+                                                                                &pretty_body(raw_body),
+                                                                                "Body",
+                                                                                cx,
+                                                                            );
+                                                                        } else {
+                                                                            this.copy_text(raw_body, "Body", cx);
+                                                                        }
+                                                                    }
+                                                                }))
+                                                        })
                                                     }),
                                             ),
                                     )
@@ -963,8 +1130,8 @@ impl Render for DetailView {
                                                 .child(a11y_text("det-body-note-text", n.to_owned())),
                                         )
                                     })
-                                    .child(if let Some((render_img, w, h)) = self.cached_image.clone() {
-                                        let zoom_img = render_img.clone();
+                                    .child(if let PreviewImage::Loaded { decoded, .. } = &self.preview_image {
+                                        let (w, h) = (decoded.orig_width, decoded.orig_height);
                                         div()
                                             .id("det-img-preview")
                                             .role(Role::Button)
@@ -979,20 +1146,38 @@ impl Render for DetailView {
                                             .flex_col()
                                             .items_center()
                                             .gap(px(6.))
-                                            .on_click(cx.listener(move |_, _, _, cx| {
-                                                cx.emit(DetailEvent::ZoomImage {
-                                                    image: zoom_img.clone(),
-                                                    width: w,
-                                                    height: h,
-                                                });
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(detail) = &this.detail
+                                                    && let PreviewImage::Loaded { decoded, .. } = &this.preview_image
+                                                {
+                                                    cx.emit(DetailEvent::ZoomImage {
+                                                        raw_base64: this.raw_body(detail).to_owned(),
+                                                        placeholder: Some(decoded.image.clone()),
+                                                        width: decoded.orig_width,
+                                                        height: decoded.orig_height,
+                                                    });
+                                                }
                                             }))
-                                            .child(img(ImageSource::Render(render_img)).max_w_full().max_h(px(360.)))
+                                            .child(
+                                                img(ImageSource::Render(decoded.image.clone()))
+                                                    .max_w_full()
+                                                    .max_h(px(360.)),
+                                            )
                                             .child(
                                                 div()
                                                     .text_xs()
                                                     .text_color(muted)
                                                     .child(format!("{w} × {h} · 点击查看大图")),
                                             )
+                                            .into_any_element()
+                                    } else if loading_image {
+                                        div()
+                                            .id("det-img-loading")
+                                            .role(Role::Status)
+                                            .p(px(16.))
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(a11y_text("det-img-loading-text", "正在解码图片…"))
                                             .into_any_element()
                                     } else if event_stream && self.pretty {
                                         self.render_sse_cards(raw_body, cx).into_any_element()
@@ -1077,7 +1262,8 @@ impl DetailView {
                 let preview = if frame.has_data && expanded {
                     let pretty = pretty_body(&frame.data);
                     if show_all {
-                        Some((pretty.clone(), 0usize, pretty.lines().count()))
+                        let total_lines = pretty.lines().count();
+                        Some((pretty, 0usize, total_lines))
                     } else {
                         let p = limit_pretty_lines(&pretty, SSE_PREVIEW_LINES);
                         Some((p.text, p.hidden_lines, p.total_lines))
@@ -1085,12 +1271,6 @@ impl DetailView {
                 } else {
                     None
                 };
-                let copy_payload = if frame.has_data {
-                    pretty_body(&frame.data)
-                } else {
-                    frame.comments.join("\n")
-                };
-
                 div()
                     .id(SharedString::from(format!("sse-card-{index}")))
                     .role(Role::ListItem)
@@ -1177,7 +1357,12 @@ impl DetailView {
                                                 .label("复制")
                                                 .accessibility_label(format!("复制事件 #{}", index + 1))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.copy_text(&copy_payload, &format!("事件 #{}", index + 1), cx);
+                                                    if let Some(detail) = &this.detail
+                                                        && let Some(payload) =
+                                                            sse_copy_payload(this.raw_body(detail), index)
+                                                    {
+                                                        this.copy_text(&payload, &format!("事件 #{}", index + 1), cx);
+                                                    }
                                                 })),
                                         )
                                     }),
@@ -1281,5 +1466,31 @@ impl DetailView {
                         )
                     })
             }))
+    }
+}
+
+fn sse_copy_payload(body: &str, index: usize) -> Option<String> {
+    let frame = parse_sse_frames(body).into_iter().nth(index)?;
+    if frame.has_data {
+        Some(pretty_body(&frame.data))
+    } else if !frame.comments.is_empty() {
+        Some(frame.comments.join("\n"))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copies_the_selected_sse_frame() {
+        let body = "data: unrelated\n\n: ping\n: keep-alive\n\ndata: {\n data: ignored\ndata: \"count\":2}\n\nid: done";
+        assert_eq!(sse_copy_payload(body, 0).as_deref(), Some("unrelated"));
+        assert_eq!(sse_copy_payload(body, 1).as_deref(), Some("ping\nkeep-alive"));
+        assert_eq!(sse_copy_payload(body, 2).as_deref(), Some("{\n  \"count\": 2\n}"));
+        assert_eq!(sse_copy_payload(body, 3), None);
+        assert_eq!(sse_copy_payload(body, 4), None);
     }
 }
