@@ -408,70 +408,15 @@ pub fn show_main_window(cx: &mut App) {
 
 /// Handle `Cmd+W` / `Ctrl+W` consistently with clicking the window close button.
 fn handle_close_window_shortcut(cx: &mut App) {
+    let handle = cx.try_global::<AppShellGlobal>().and_then(|s| s.main_window);
     #[cfg(target_os = "macos")]
-    {
-        let handle = cx.try_global::<AppShellGlobal>().and_then(|s| s.main_window);
-        let is_fullscreen = handle
-            .and_then(|h| {
-                h.update(cx, |_, window, _| window.is_fullscreen() || window.is_simple_fullscreen())
-                    .ok()
-            })
-            .unwrap_or(false);
-
-        if is_fullscreen {
-            // AppKit cannot hide a native full-screen window via `[NSApp hide:]` and switching
-            // activation policy while a full-screen Space is active glitches the Space transition.
-            // Close the window cleanly so macOS exits the full-screen Space, keeping the in-process
-            // proxy and menu bar icon running via `QuitMode::Explicit`.
-            close_fullscreen_window_to_tray_macos(handle, cx);
-        } else {
-            hide_to_tray_macos(cx);
-        }
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        let handle = cx.try_global::<AppShellGlobal>().and_then(|s| s.main_window);
-        if cx.has_global::<AppShellGlobal>() {
-            let shell = cx.global_mut::<AppShellGlobal>();
-            shell.main_window = None;
-            shell.app_entity = None;
-        }
-        if let Some(handle) = handle {
-            let _ = handle.update(cx, |_, window, _| {
-                window.remove_window();
-            });
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn hide_to_tray_macos(cx: &mut App) {
-    cx.hide();
-    cx.set_activation_policy(ActivationPolicy::Accessory);
-}
-
-#[cfg(target_os = "macos")]
-fn schedule_hide_dock_after_fullscreen_close(cx: &mut App) {
-    cx.spawn(async move |cx| {
-        let _ = crate::runtime::spawn(async {
-            tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+    let is_fullscreen = handle
+        .and_then(|h| {
+            h.update(cx, |_, window, _| window.is_fullscreen() || window.is_simple_fullscreen())
+                .ok()
         })
-        .await;
-        cx.update(|cx| {
-            let still_closed = cx
-                .try_global::<AppShellGlobal>()
-                .is_some_and(|s| s.main_window.is_none() && !s.quitting);
-            if still_closed {
-                cx.set_activation_policy(ActivationPolicy::Accessory);
-            }
-        });
-    })
-    .detach();
-}
+        .unwrap_or(false);
 
-#[cfg(target_os = "macos")]
-fn close_fullscreen_window_to_tray_macos(handle: Option<WindowHandle<Root>>, cx: &mut App) {
     if cx.has_global::<AppShellGlobal>() {
         let shell = cx.global_mut::<AppShellGlobal>();
         shell.main_window = None;
@@ -482,37 +427,58 @@ fn close_fullscreen_window_to_tray_macos(handle: Option<WindowHandle<Root>>, cx:
             window.remove_window();
         });
     }
-    schedule_hide_dock_after_fullscreen_close(cx);
+
+    #[cfg(target_os = "macos")]
+    hide_dock_after_window_close_macos(is_fullscreen, cx);
 }
 
-/// Hide the window to menu bar / tray. Returns `true` if the OS should destroy the window
-/// (Windows/Linux, or macOS native full-screen), or `false` if we kept it alive while hidden (macOS windowed).
+#[cfg(target_os = "macos")]
+fn hide_dock_if_window_still_closed(cx: &mut App) {
+    let still_closed = cx
+        .try_global::<AppShellGlobal>()
+        .is_some_and(|s| s.main_window.is_none() && !s.quitting);
+    if still_closed {
+        cx.set_activation_policy(ActivationPolicy::Accessory);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn hide_dock_after_window_close_macos(was_fullscreen: bool, cx: &mut App) {
+    if was_fullscreen {
+        // Switching activation policy while a native full-screen Space is animating out glitches
+        // the Space transition; wait briefly for macOS to finish leaving the Space first.
+        cx.spawn(async move |cx| {
+            let _ = crate::runtime::spawn(async {
+                tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+            })
+            .await;
+            cx.update(hide_dock_if_window_still_closed);
+        })
+        .detach();
+    } else {
+        cx.defer(hide_dock_if_window_still_closed);
+    }
+}
+
+/// Close the main window while keeping the in-process proxy and tray/menu bar icon alive via
+/// `QuitMode::Explicit`. Always returns `true` so the OS destroys the window and releases its
+/// Metal swapchain / IOSurface and GPUI view tree until reopened.
 pub fn hide_to_tray(window: &mut Window, cx: &mut App) -> bool {
     #[cfg(target_os = "macos")]
-    {
-        if window.is_fullscreen() || window.is_simple_fullscreen() {
-            if cx.has_global::<AppShellGlobal>() {
-                let shell = cx.global_mut::<AppShellGlobal>();
-                shell.main_window = None;
-                shell.app_entity = None;
-            }
-            schedule_hide_dock_after_fullscreen_close(cx);
-            return true;
-        }
-        hide_to_tray_macos(cx);
-        false
+    let was_fullscreen = window.is_fullscreen() || window.is_simple_fullscreen();
+    #[cfg(not(target_os = "macos"))]
+    let _ = window;
+
+    if cx.has_global::<AppShellGlobal>() {
+        let shell = cx.global_mut::<AppShellGlobal>();
+        shell.main_window = None;
+        shell.app_entity = None;
     }
 
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = window;
-        if cx.has_global::<AppShellGlobal>() {
-            let shell = cx.global_mut::<AppShellGlobal>();
-            shell.main_window = None;
-            shell.app_entity = None;
-        }
-        true
-    }
+    #[cfg(target_os = "macos")]
+    hide_dock_after_window_close_macos(was_fullscreen, cx);
+
+    true
 }
 
 fn show_and_update_app(

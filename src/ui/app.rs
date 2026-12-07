@@ -8,7 +8,7 @@ use gpui::{
     AccessibleAction, AppContext as _, Context, Entity, FocusHandle, Focusable, ImageSource, InteractiveElement as _,
     IntoElement, KeyDownEvent, ParentElement as _, Pixels, Rems, Render, RenderImage, Role, ScrollEvent, SharedString,
     Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Toggled, UniformListScrollHandle,
-    Window, div, img, prelude::FluentBuilder as _, px, uniform_list,
+    Window, WindowVisibility, div, img, prelude::FluentBuilder as _, px, uniform_list,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::Disableable as _;
@@ -178,6 +178,8 @@ pub struct MitmDesktopApp {
     refresh_pending_records: bool,
     refresh_pending_meta: bool,
     refresh_pending_detail: bool,
+    refresh_pending_recent_requests: bool,
+    hidden_ui_dirty: bool,
     refresh_scheduled: bool,
 
     // Inputs & child views
@@ -195,6 +197,8 @@ pub struct MitmDesktopApp {
     modal: Option<ActiveModal>,
     lightbox: Option<LightboxState>,
     lightbox_seq: u64,
+    _meta_poll_task: Option<Task<()>>,
+    _event_stream_task: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
 
@@ -335,6 +339,10 @@ impl MitmDesktopApp {
             }
         }));
 
+        subs.push(cx.observe_window_visibility(window, |this, visibility, window, cx| {
+            this.handle_window_visibility_change(visibility, window, cx);
+        }));
+
         cx.on_release(|this, cx| {
             if let Some(image) = this.lightbox.take().and_then(|lb| lb.full_image) {
                 cx.drop_image(image, None);
@@ -386,6 +394,8 @@ impl MitmDesktopApp {
             refresh_pending_records: false,
             refresh_pending_meta: false,
             refresh_pending_detail: false,
+            refresh_pending_recent_requests: false,
+            hidden_ui_dirty: false,
             refresh_scheduled: false,
             max_records_input,
             max_records_dirty: false,
@@ -399,6 +409,8 @@ impl MitmDesktopApp {
             modal: None,
             lightbox: None,
             lightbox_seq: 0,
+            _meta_poll_task: None,
+            _event_stream_task: None,
             _subs: subs,
         };
 
@@ -523,9 +535,9 @@ impl MitmDesktopApp {
         self.sync_tray(cx);
     }
 
-    fn start_periodic_meta_poll(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_periodic_meta_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let window_handle = window.window_handle();
-        cx.spawn(async move |this, cx| {
+        let task = cx.spawn(async move |this, cx| {
             loop {
                 let _ = crate::runtime::spawn(async {
                     tokio::time::sleep(Duration::from_secs(10)).await;
@@ -534,8 +546,13 @@ impl MitmDesktopApp {
                 let ok = window_handle
                     .update(cx, |_, window, cx| {
                         this.update(cx, |this, cx| {
-                            if this.live {
+                            if !this.live {
+                                return;
+                            }
+                            if window.is_visible() {
                                 this.refresh_meta(window, cx);
+                            } else {
+                                this.refresh_pending_meta = true;
                             }
                         })
                         .is_ok()
@@ -545,11 +562,40 @@ impl MitmDesktopApp {
                     break;
                 }
             }
-        })
-        .detach();
+        });
+        self._meta_poll_task = Some(task);
+    }
+
+    fn handle_window_visibility_change(
+        &mut self, visibility: WindowVisibility, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if !visibility.is_visible() {
+            return;
+        }
+        let do_rec = std::mem::take(&mut self.refresh_pending_records);
+        let do_meta = std::mem::take(&mut self.refresh_pending_meta);
+        let do_det = std::mem::take(&mut self.refresh_pending_detail);
+        let do_recent = std::mem::take(&mut self.refresh_pending_recent_requests);
+        let dirty = std::mem::take(&mut self.hidden_ui_dirty);
+        if do_rec {
+            self.refresh_records(cx);
+        }
+        if do_meta {
+            self.refresh_meta(window, cx);
+        }
+        if do_det {
+            self.refresh_active_detail(window, cx);
+        }
+        if do_recent && matches!(self.modal, Some(ActiveModal::RecentRequests { .. })) {
+            self.refresh_recent_requests(cx);
+        }
+        if dirty {
+            cx.notify();
+        }
     }
 
     fn connect(&mut self, conn: ActiveConnection, window: &mut Window, cx: &mut Context<Self>) {
+        self._event_stream_task = None;
         self.connection = conn.clone();
         self.connection_epoch += 1;
         let epoch = self.connection_epoch;
@@ -564,6 +610,11 @@ impl MitmDesktopApp {
         self.records.clear();
         self.records_total = 0;
         self.next_before = None;
+        self.refresh_pending_records = false;
+        self.refresh_pending_meta = false;
+        self.refresh_pending_detail = false;
+        self.refresh_pending_recent_requests = false;
+        self.hidden_ui_dirty = false;
         self.close_detail(window, cx);
 
         let client = match MitmClient::from_connection(&conn) {
@@ -585,7 +636,7 @@ impl MitmDesktopApp {
         // Start SSE event stream listener bound to this connection epoch
         let mut rx = client.start_event_stream();
         let window_handle = window.window_handle();
-        cx.spawn(async move |this, cx| {
+        let stream_task = cx.spawn(async move |this, cx| {
             loop {
                 let next_sig = crate::runtime::spawn(async move {
                     let item = rx.recv().await;
@@ -613,24 +664,39 @@ impl MitmDesktopApp {
                     break;
                 }
             }
-        })
-        .detach();
+        });
+        self._event_stream_task = Some(stream_task);
     }
 
     fn handle_stream_signal(&mut self, signal: StreamSignal, window: &mut Window, cx: &mut Context<Self>) {
         match signal {
             StreamSignal::Connected => {
+                let changed = !self.live || self.error.is_some();
                 self.live = true;
                 self.error = None;
                 self.queue_refresh(true, true, true, window, cx);
-                cx.notify();
+                if changed {
+                    if window.is_visible() {
+                        cx.notify();
+                    } else {
+                        self.hidden_ui_dirty = true;
+                    }
+                }
             }
             StreamSignal::Disconnected(msg) => {
+                let next_error = if msg.contains("401") { Some(msg) } else { None };
+                let changed = self.live || (next_error.is_some() && self.error != next_error);
                 self.live = false;
-                if msg.contains("401") {
-                    self.error = Some(msg);
+                if let Some(err) = next_error {
+                    self.error = Some(err);
                 }
-                cx.notify();
+                if changed {
+                    if window.is_visible() {
+                        cx.notify();
+                    } else {
+                        self.hidden_ui_dirty = true;
+                    }
+                }
             }
             StreamSignal::Event(ev) => match ev.kind.as_str() {
                 "record_created" => {
@@ -651,7 +717,11 @@ impl MitmDesktopApp {
                 }
                 "recent_requests" => {
                     if matches!(self.modal, Some(ActiveModal::RecentRequests { .. })) {
-                        self.refresh_recent_requests(cx);
+                        if window.is_visible() {
+                            self.refresh_recent_requests(cx);
+                        } else {
+                            self.refresh_pending_recent_requests = true;
+                        }
                     }
                 }
                 "records_cleared" => {
@@ -662,6 +732,9 @@ impl MitmDesktopApp {
                     self.history_dirty = false;
                     self.close_detail(window, cx);
                     self.queue_refresh(true, true, false, window, cx);
+                    if !window.is_visible() {
+                        self.hidden_ui_dirty = true;
+                    }
                 }
                 _ => {
                     self.queue_refresh(true, true, true, window, cx);
@@ -674,7 +747,7 @@ impl MitmDesktopApp {
         self.refresh_pending_records |= records;
         self.refresh_pending_meta |= meta;
         self.refresh_pending_detail |= detail;
-        if self.refresh_scheduled {
+        if !window.is_visible() || self.refresh_scheduled {
             return;
         }
         self.refresh_scheduled = true;
@@ -687,6 +760,9 @@ impl MitmDesktopApp {
             let _ = window_handle.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |this, cx| {
                     this.refresh_scheduled = false;
+                    if !window.is_visible() {
+                        return;
+                    }
                     let do_rec = std::mem::take(&mut this.refresh_pending_records);
                     let do_meta = std::mem::take(&mut this.refresh_pending_meta);
                     let do_det = std::mem::take(&mut this.refresh_pending_detail);
@@ -754,46 +830,85 @@ impl MitmDesktopApp {
                     }
                     match res {
                         Ok(Ok((settings, targets, groups, tls_errors))) => {
+                            let mut changed = false;
                             if !this.max_records_dirty {
-                                this.max_records_input
-                                    .update(cx, |inp, cx| inp.set_value(settings.max_records.to_string(), window, cx));
+                                let desired = settings.max_records.to_string();
+                                if this.max_records_input.read(cx).value().as_ref() != desired {
+                                    this.max_records_input
+                                        .update(cx, |inp, cx| inp.set_value(desired, window, cx));
+                                    changed = true;
+                                }
                             }
                             if !this.target_suffix_filter.is_empty()
                                 && !targets.iter().any(|t| t.suffix == this.target_suffix_filter)
                             {
                                 this.target_suffix_filter.clear();
+                                changed = true;
                             }
                             let prev_ca_available = this.settings.as_ref().map(|s| s.ca_available);
+                            let tray_changed = this.settings.as_ref().is_none_or(|prev| {
+                                prev.capture_enabled != settings.capture_enabled
+                                    || prev.capture_cli_managed != settings.capture_cli_managed
+                            });
                             let ca_available = settings.ca_available;
-                            if prev_ca_available == Some(true) && !ca_available {
+                            if prev_ca_available == Some(true) && !ca_available && this.ca_warning_dismissed {
                                 this.ca_warning_dismissed = false;
+                                changed = true;
                             }
-                            this.settings = Some(settings);
-                            this.targets = targets.clone();
-                            this.groups = groups;
-                            this.tls_errors = tls_errors;
+                            if this.settings.as_ref() != Some(&settings) {
+                                this.settings = Some(settings);
+                                changed = true;
+                            }
+                            let targets_changed = this.targets != targets;
+                            if targets_changed {
+                                this.targets = targets.clone();
+                                changed = true;
+                            }
+                            if this.groups != groups {
+                                this.groups = groups;
+                                changed = true;
+                            }
+                            if this.tls_errors != tls_errors {
+                                this.tls_errors = tls_errors;
+                                changed = true;
+                            }
                             if !ca_available {
-                                this.ca_trusted = None;
-                                this.checking_ca_trust = false;
-                                this.ca_trust_req_seq += 1;
-                                this.ca_trust_checked_epoch = None;
+                                if this.ca_trusted.is_some()
+                                    || this.checking_ca_trust
+                                    || this.ca_trust_checked_epoch.is_some()
+                                {
+                                    this.ca_trusted = None;
+                                    this.checking_ca_trust = false;
+                                    this.ca_trust_req_seq += 1;
+                                    this.ca_trust_checked_epoch = None;
+                                    changed = true;
+                                }
                             } else if this.ca_trust_checked_epoch != Some(this.connection_epoch)
                                 || prev_ca_available == Some(false)
                             {
                                 this.ca_trust_checked_epoch = Some(this.connection_epoch);
                                 this.check_active_ca_trust(false, cx);
+                                changed = true;
                             }
-                            if let Some(ActiveModal::RecentRequests { view, .. }) = &this.modal {
+                            if targets_changed && let Some(ActiveModal::RecentRequests { view, .. }) = &this.modal {
                                 let reqs = this.recent_requests.clone();
                                 view.update(cx, |v, cx| v.update_data(reqs, targets, cx));
                             }
-                            this.sync_tray(cx);
+                            if tray_changed {
+                                this.sync_tray(cx);
+                            }
+                            if changed {
+                                cx.notify();
+                            }
                         }
                         Ok(Err(err)) | Err(err) => {
-                            this.error = Some(err.to_string());
+                            let msg = err.to_string();
+                            if this.error.as_deref() != Some(msg.as_str()) {
+                                this.error = Some(msg);
+                                cx.notify();
+                            }
                         }
                     }
-                    cx.notify();
                 });
             });
         })
@@ -805,8 +920,10 @@ impl MitmDesktopApp {
             return;
         };
         if !self.pin_to_latest || self.loading_more {
-            self.history_dirty = true;
-            cx.notify();
+            if !self.history_dirty {
+                self.history_dirty = true;
+                cx.notify();
+            }
             return;
         }
         self.records_req_seq += 1;
@@ -838,22 +955,34 @@ impl MitmDesktopApp {
                     return;
                 }
                 if !this.pin_to_latest {
-                    this.history_dirty = true;
-                    cx.notify();
+                    if !this.history_dirty {
+                        this.history_dirty = true;
+                        cx.notify();
+                    }
                     return;
                 }
                 match res {
                     Ok(Ok((records, next_before, total))) => {
-                        this.records = records;
-                        this.next_before = next_before;
-                        this.records_total = total;
-                        this.history_dirty = false;
+                        let changed = this.records != records
+                            || this.next_before != next_before
+                            || this.records_total != total
+                            || this.history_dirty;
+                        if changed {
+                            this.records = records;
+                            this.next_before = next_before;
+                            this.records_total = total;
+                            this.history_dirty = false;
+                            cx.notify();
+                        }
                     }
                     Ok(Err(err)) | Err(err) => {
-                        this.error = Some(err.to_string());
+                        let msg = err.to_string();
+                        if this.error.as_deref() != Some(msg.as_str()) {
+                            this.error = Some(msg);
+                            cx.notify();
+                        }
                     }
                 }
-                cx.notify();
             });
         })
         .detach();
@@ -1511,7 +1640,9 @@ impl MitmDesktopApp {
         cx.spawn(async move |this, cx| {
             let res = crate::runtime::spawn(async move { client.get_recent_requests().await }).await;
             let _ = this.update(cx, |this, cx| {
-                if let Ok(Ok(reqs)) = res {
+                if let Ok(Ok(reqs)) = res
+                    && this.recent_requests != reqs
+                {
                     this.recent_requests = reqs.clone();
                     let targets = this.targets.clone();
                     if let Some(ActiveModal::RecentRequests { view, .. }) = &this.modal {

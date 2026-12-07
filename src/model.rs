@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Settings {
     pub capture_enabled: bool,
     pub capture_cli_managed: bool,
@@ -30,7 +30,7 @@ pub struct Target {
     pub enabled: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RecentProxyRequest {
     pub id: u64,
     pub started_at_ms: i64,
@@ -40,7 +40,7 @@ pub struct RecentProxyRequest {
     pub host: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RecordSummary {
     pub id: String,
     pub started_at_ms: i64,
@@ -152,14 +152,14 @@ impl RecordFilter {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PathGroup {
     pub path: String,
     pub count: i64,
     pub last_seen_ms: i64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HostGroup {
     pub host: String,
     pub count: i64,
@@ -167,7 +167,7 @@ pub struct HostGroup {
     pub paths: Vec<PathGroup>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TlsErrorGroup {
     pub authority: String,
     pub client_ip: String,
