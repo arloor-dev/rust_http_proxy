@@ -10,7 +10,7 @@
 - **三栏抓包工作区**：可拖拽分栏、解密域名后缀管理、URL 分类树、虚拟化请求列表、Request/Response 详情（Tree-sitter JSON 高亮、SSE 事件卡片、图片预览与缩放 Lightbox、原生导出与图片剪贴板）。
 - **Stub 规则管理器**：规则拖拽排序、URL 匹配测试、Response / Upstream / Headers / ModHeader 模式、JSON 格式化与 `Cmd/Ctrl+S` 保存。
 - **请求重放（Replay）与多环境 Profile**：支持修改并经由代理或直连重放任意捕获请求；支持管理多个远程 `rust_http_proxy` 连接（支持自签 `--over-tls` 证书、本地 `0600` 凭据文件或系统钥匙串）。
-- **语义化版本展示与自动更新**：工具栏、菜单栏/托盘与设置页展示编译期注入的版本号与 Git 信息（未发正式版自动附带 `+dev.<N>.g<sha>`）；支持启动与后台自动检查本仓库 GitHub Releases 中的 `v*+desktop` 标签（兼容历史 `desktop-v*`）、SHA-256 校验下载，并在 macOS `.app` 与 Windows 用户安装目录内一键替换重启更新。
+- **语义化版本展示与自动更新**：工具栏、菜单栏/托盘与设置页展示编译期注入的版本号与 Git 信息（未发正式版自动附带 `+dev.<N>.g<sha>`）；支持启动与后台自动检查本仓库 GitHub Releases 中的 `v*+desktop` 标签、SHA-256 校验下载，并在 macOS `.app` 与 Windows 用户安装目录内一键替换重启更新。
 
 ## 构建与打包
 

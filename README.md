@@ -64,7 +64,16 @@ docker run --rm -it --privileged --net host --pid host quay.io/arloor/rust_http_
 
 > 💡 Docker 镜像通过 GitHub Actions 自动构建，始终保持最新版本
 
-### 方式三：从源码编译
+### 方式三：桌面客户端（macOS / Windows）
+
+仓库 GitHub `latest` 只指向命令行工具，**不要**用 `/releases/latest` 下载桌面端。打开 [Releases](https://github.com/arloor-dev/rust_http_proxy/releases) 中标题为 `MITM Desktop v…` 的条目（tag 为 `v<version>+desktop`）：
+
+- macOS Apple Silicon：下载 `MITM-Desktop-<version>-macos-arm64.zip`，解压后将 `MITM Desktop.app` 拖到「应用程序」
+- Windows x64：下载 `MITM-Desktop-<version>-windows-x64.zip`，解压后运行 `mitm-desktop.exe`；也可用仓库内 `desktop/scripts/package-windows.ps1 -Install` 安装到当前用户
+
+应用内会按 `v*+desktop` 检查更新。从源码打包见下方 [`desktop/`](#原生桌面客户端-desktop)。
+
+### 方式四：从源码编译
 
 ```bash
 # 克隆仓库
@@ -179,4 +188,4 @@ cargo run -p mitm-desktop
 bash desktop/scripts/package-macos-app.sh
 ```
 
-桌面端与 CLI 共用根 `Cargo.toml` 的 `[workspace.package].version`。CLI / Chrome·Edge 扩展发版标签为 `v<version>`（无 metadata，并作为仓库 GitHub `latest`）；桌面端单独打 `v<version>+desktop`，Release 标题为 `MITM Desktop v<version>`，且不占用 `latest`。自动更新会从本仓库 GitHub Releases 中挑选最新的 `v*+desktop` 资产，并兼容历史 `desktop-v*` 标签。
+桌面端与 CLI 共用根 `Cargo.toml` 的 `[workspace.package].version`。CLI / Chrome·Edge 扩展发版标签为 `v<version>`（无 metadata，并作为仓库 GitHub `latest`）；桌面端单独打 `v<version>+desktop`，Release 标题为 `MITM Desktop v<version>`，且不占用 `latest`。自动更新会从本仓库 GitHub Releases 中挑选最新的 `v*+desktop` 资产。
