@@ -1,4 +1,0 @@
-[submodule "mitm-desktop"]
-	path = mitm-desktop
-	url = https://github.com/arloor/mitm-desktop.git
-	branch = main
