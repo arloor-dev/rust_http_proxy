@@ -111,15 +111,30 @@ jobs:
             echo "sha_short=${sha_short}"
           } >> "$GITHUB_OUTPUT"
 
-  check:
-    name: Check (${{ matrix.os }})
+  check-macos:
+    name: Check (macos)
     needs: [prepare]
     if: needs.prepare.outputs.should_ci == 'true'
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
+    runs-on: [self-hosted, tuka-local-macos]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Format check
+        run: cargo fmt --check -p mitm-desktop
+      - name: Clippy
+        run: cargo clippy -p mitm-desktop --all-targets -- -D warnings
+      - name: Test
+        run: cargo test -p mitm-desktop
+
+  check-windows:
+    name: Check (windows)
+    needs: [prepare]
+    if: needs.prepare.outputs.should_ci == 'true'
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
         with:
@@ -139,13 +154,12 @@ jobs:
     name: Package macOS (arm64)
     needs: [prepare]
     if: needs.prepare.outputs.should_release == 'true' || github.event_name == 'workflow_dispatch'
-    runs-on: macos-latest
+    runs-on: [self-hosted, tuka-local-macos]
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
       - name: Build and package macOS .app
         env:
           APP_RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
@@ -214,7 +228,7 @@ jobs:
 
   release:
     name: Create GitHub Release
-    needs: [prepare, check, package-macos, package-windows]
+    needs: [prepare, check-macos, check-windows, package-macos, package-windows]
     if: needs.prepare.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:
