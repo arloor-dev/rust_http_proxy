@@ -9,7 +9,7 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 WORKSPACE_DIR="$(cd "$ROOT_DIR/.." && pwd)"
 APP_NAME="MITM Desktop"
 BUNDLE_ID="dev.arloor.rust-http-proxy.mitm-desktop"
-VERSION="$(grep -m1 '^version' "$ROOT_DIR/Cargo.toml" | sed -E 's/.*"([^"]+)".*/\1/')"
+VERSION="$(python3 "$WORKSPACE_DIR/scripts/read_workspace_version.py" "$WORKSPACE_DIR")"
 DIST_DIR="$ROOT_DIR/dist"
 APP_DIR="$DIST_DIR/$APP_NAME.app"
 

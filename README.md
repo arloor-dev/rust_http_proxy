@@ -149,11 +149,11 @@ npm run build:extension
 - “明文抓取”开关修改服务端共享设置；由 `--mitm-dump` 锁定时不可切换。关闭弹窗或管理页不会停止服务端抓包。
 - 扩展构建输出与 Web 构建分离；`npm run build` 仍生成原来的 `mitm-ui/dist`。
 
-CI 会先测试并重新构建 Web UI，再将生成的 `mitm-ui/dist` 嵌入 Rust 二进制。正式发布由推送 `v<版本号>` Tag 或 `master` 上更新 `rust_http_proxy/Cargo.toml` 版本号自动打 Tag 触发，即使仓库中的 dist 未同步更新，也会使用当次构建产物继续发布；UI 测试或构建失败仍会中止发布。PR 构建保留 dist 一致性检查，前端变更请同时提交 `npm run build` 生成的产物。
+CI 会先测试并重新构建 Web UI，再将生成的 `mitm-ui/dist` 嵌入 Rust 二进制。正式发布由推送 `v<版本号>` Tag 或 `master` 上更新根 `Cargo.toml` 的 `[workspace.package].version` 后自动打 Tag 触发，即使仓库中的 dist 未同步更新，也会使用当次构建产物继续发布；UI 测试或构建失败仍会中止发布。PR 构建保留 dist 一致性检查，前端变更请同时提交 `npm run build` 生成的产物。
 
 #### 扩展发行包
 
-Release 流程会独立构建并上传 `rust-http-proxy-mitm-extension-v<版本号>.zip`，Chrome 和 Edge 共用。ZIP 内的 `manifest.json` 位于根目录，其版本号取自 `rust_http_proxy/Cargo.toml`。下载后先解压，再在浏览器扩展管理页选择“加载解压缩的扩展”，指向解压目录；这不是商店自动安装包。
+Release 流程会独立构建并上传 `rust-http-proxy-mitm-extension-v<版本号>.zip`，Chrome 和 Edge 共用。ZIP 内的 `manifest.json` 位于根目录，其版本号取自根 `Cargo.toml` 的 `[workspace.package].version`（与 CLI 相同，不含 `+metadata`）。下载后先解压，再在浏览器扩展管理页选择“加载解压缩的扩展”，指向解压目录；这不是商店自动安装包。
 
 本地生成同样的发行包（需要 Python 3.9+）：
 
@@ -179,4 +179,4 @@ cargo run -p mitm-desktop
 bash desktop/scripts/package-macos-app.sh
 ```
 
-桌面端使用独立版本号 `desktop/Cargo.toml`，发版标签为 `desktop-v<version>`，与代理端的 `v<version>` 互不占用。自动更新会从本仓库 GitHub Releases 中挑选最新的 `desktop-v*` 资产。
+桌面端与 CLI 共用根 `Cargo.toml` 的 `[workspace.package].version`。CLI / Chrome·Edge 扩展发版标签为 `v<version>`（无 metadata，并作为仓库 GitHub `latest`）；桌面端单独打 `v<version>+desktop`，Release 标题为 `MITM Desktop v<version>`，且不占用 `latest`。自动更新会从本仓库 GitHub Releases 中挑选最新的 `v*+desktop` 资产，并兼容历史 `desktop-v*` 标签。

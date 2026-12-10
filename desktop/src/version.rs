@@ -13,7 +13,11 @@ pub fn long_version() -> String {
 }
 
 pub fn display_tag() -> String {
-    format!("desktop-v{APP_VERSION}")
+    if APP_VERSION == PKG_VERSION {
+        format!("v{PKG_VERSION}+desktop")
+    } else {
+        format!("v{APP_VERSION}")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +53,7 @@ pub struct SemVer {
 
 impl SemVer {
     /// Parse a SemVer string with optional `desktop-v` / `v` prefix and optional `+build` metadata.
+    /// Historical `desktop-v*` tags and `v*+desktop` tags both parse; `+build` is ignored.
     pub fn parse(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
         let without_desktop = trimmed.strip_prefix("desktop-").unwrap_or(trimmed);
@@ -146,6 +151,8 @@ mod tests {
         assert!(is_newer_version("0.1.5", "0.1.6"));
         assert!(is_newer_version("0.1.8", "desktop-v0.1.9"));
         assert!(!is_newer_version("0.1.9", "desktop-v0.1.9"));
+        assert!(is_newer_version("0.1.9", "v0.1.10+desktop"));
+        assert!(!is_newer_version("0.1.10", "v0.1.10+desktop"));
         assert!(is_newer_version("0.1.5+dev.12.g1234abcd", "v0.1.6"));
         assert!(!is_newer_version("0.1.5+dev.12.g1234abcd", "v0.1.5"));
         assert!(!is_newer_version("0.1.5", "v0.1.5"));
@@ -155,5 +162,15 @@ mod tests {
         assert!(!is_newer_version("0.2.0", "0.2.0-rc.2"));
         assert!(is_newer_version("0.1.9", "0.1.10"));
         assert!(!is_newer_version("0.1.5", "not-a-version"));
+    }
+
+    #[test]
+    fn display_tag_uses_desktop_metadata_for_exact_releases() {
+        if APP_VERSION == PKG_VERSION {
+            assert_eq!(display_tag(), format!("v{PKG_VERSION}+desktop"));
+        } else {
+            assert_eq!(display_tag(), format!("v{APP_VERSION}"));
+            assert!(!display_tag().contains("+desktop+"));
+        }
     }
 }

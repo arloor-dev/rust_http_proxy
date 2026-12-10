@@ -4,6 +4,8 @@ default-members = ["rust_http_proxy", "log_x", "io_x", "prom_label"]
 resolver = "2"
 
 [workspace.package]
+# Single SemVer source for rust_http_proxy (CLI + browser extension) and mitm-desktop.
+version = "0.1.10"
 license = "LGPL-2.1-only OR BSD-2-Clause"
 
 [workspace.dependencies]

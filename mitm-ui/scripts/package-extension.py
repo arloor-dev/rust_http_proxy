@@ -2,16 +2,15 @@
 import json
 from pathlib import Path
 import re
+import sys
 import zipfile
 
 root = Path(__file__).resolve().parents[1]
 dist = root / "dist-extension"
-cargo = (root.parent / "rust_http_proxy" / "Cargo.toml").read_text()
-package = re.search(r"(?ms)^\[package\]\s*$(.*?)(?=^\[|\Z)", cargo)
-version_field = re.search(r'^version\s*=\s*"([^"\n]+)"', package[1] if package else "", re.MULTILINE)
-if version_field is None:
-    raise ValueError("Missing explicit [package] version in rust_http_proxy/Cargo.toml")
-version = version_field[1]
+sys.path.insert(0, str(root.parent / "scripts"))
+from read_workspace_version import read_workspace_version
+
+version = read_workspace_version(root.parent)
 if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){0,3}", version) or any(int(part) > 65535 for part in version.split(".")) or not any(int(part) for part in version.split(".")):
     raise ValueError(f"Project version is not a valid browser extension version: {version}")
 

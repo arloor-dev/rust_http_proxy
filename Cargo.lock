@@ -5060,7 +5060,7 @@ dependencies = [
 
 [[package]]
 name = "mitm-desktop"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "anyhow",
  "arboard",
@@ -7125,7 +7125,7 @@ dependencies = [
 
 [[package]]
 name = "rust_http_proxy"
-version = "0.1.6"
+version = "0.1.10"
 dependencies = [
  "anyhow",
  "askama",

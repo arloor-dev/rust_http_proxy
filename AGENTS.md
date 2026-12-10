@@ -73,6 +73,9 @@ This guide helps Codex/agents contribute safely and consistently to this reposit
 - Keep examples current with any CLI changes.
 
 ## Release / Packaging Notes
+- CLI (`rust_http_proxy`) and the Chrome/Edge extension share `[workspace.package].version` and publish as `v<version>` with no SemVer metadata. This product line owns GitHub `latest`.
+- Desktop (`mitm-desktop`) uses the same workspace version and publishes separately as `v<version>+desktop` with `--latest=false`.
+- Do not use `desktop-v*` / `macos-v*` prefixes or `v<version>-desktop` prerelease-style tags.
 - If changes affect packaging, update related scripts or docs in:
 - `Dockerfile*`
 - `rpm/`

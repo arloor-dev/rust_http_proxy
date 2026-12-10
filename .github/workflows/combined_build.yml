@@ -18,6 +18,7 @@ jobs:
       release_tag: ${{ steps.meta.outputs.release_tag }}
       should_release: ${{ steps.meta.outputs.should_release }}
       should_auto_tag: ${{ steps.meta.outputs.should_auto_tag }}
+      should_ci: ${{ steps.meta.outputs.should_ci }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
       sha_short: ${{ steps.meta.outputs.sha_short }}
     steps:
@@ -33,12 +34,13 @@ jobs:
           set -euo pipefail
 
           cargo_version="$(
-            cargo metadata --no-deps --format-version 1 |
-              jq -r '.packages[] | select(.name == "rust_http_proxy") | .version'
+            python3 scripts/read_workspace_version.py \
+              --check-crate rust_http_proxy/Cargo.toml \
+              --check-crate desktop/Cargo.toml
           )"
 
           if [[ ! "$cargo_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::rust_http_proxy/Cargo.toml version '$cargo_version' is not a valid SemVer version"
+            echo "::error::workspace.package.version '$cargo_version' is not a valid SemVer version"
             exit 1
           fi
 
@@ -51,20 +53,33 @@ jobs:
           sha_short="$(git rev-parse --short=8 HEAD)"
           should_release="false"
           should_auto_tag="false"
+          should_ci="true"
           release_tag=""
 
           if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            if [[ "${GITHUB_REF_NAME}" != "${expected_tag}" ]]; then
-              echo "::error::Tag '${GITHUB_REF_NAME}' does not match rust_http_proxy/Cargo.toml version '${cargo_version}' (expected '${expected_tag}')"
-              exit 1
+            tag="${GITHUB_REF_NAME}"
+            tag_core="${tag#v}"
+            tag_meta=""
+            if [[ "$tag_core" == *"+"* ]]; then
+              tag_meta="${tag_core#*+}"
+              tag_core="${tag_core%%+*}"
             fi
-            if gh release view "${expected_tag}" >/dev/null 2>&1; then
-              echo "::error::GitHub Release '${expected_tag}' already exists; official releases are immutable"
-              exit 1
+            if [[ -n "$tag_meta" ]]; then
+              echo "Tag ${tag} has metadata '+${tag_meta}'; skipping CLI CI/release."
+              should_ci="false"
+            else
+              if [[ "${tag}" != "${expected_tag}" || "${tag_core}" != "${cargo_version}" ]]; then
+                echo "::error::Tag '${tag}' does not match workspace version '${cargo_version}' (expected '${expected_tag}')"
+                exit 1
+              fi
+              if gh release view "${expected_tag}" >/dev/null 2>&1; then
+                echo "::error::GitHub Release '${expected_tag}' already exists; official releases are immutable"
+                exit 1
+              fi
+              should_release="true"
+              should_auto_tag="false"
+              release_tag="${expected_tag}"
             fi
-            should_release="true"
-            should_auto_tag="false"
-            release_tag="${expected_tag}"
           elif [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/master" ]]; then
             git fetch --tags origin
             if git rev-parse -q --verify "refs/tags/${expected_tag}" >/dev/null; then
@@ -85,12 +100,14 @@ jobs:
             echo "release_tag=${release_tag}"
             echo "should_release=${should_release}"
             echo "should_auto_tag=${should_auto_tag}"
+            echo "should_ci=${should_ci}"
             echo "is_prerelease=${is_prerelease}"
             echo "sha_short=${sha_short}"
           } >> "$GITHUB_OUTPUT"
 
   build:
     needs: [prepare]
+    if: needs.prepare.outputs.should_ci == 'true'
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -242,6 +259,7 @@ jobs:
 
   extension:
     needs: [prepare]
+    if: needs.prepare.outputs.should_ci == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -329,13 +347,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          CARGO_VERSION: ${{ needs.prepare.outputs.cargo_version }}
           IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
         run: |
           set -euo pipefail
           release_args=(
             "${RELEASE_TAG}"
             release_binaries/*
-            --title "${RELEASE_TAG}"
+            --title "rust_http_proxy v${CARGO_VERSION}"
             --notes "${RELEASE_TAG} 包含三个版本：标准版、动态链接BPF版和静态链接BPF版；另附 Chrome / Edge MITM 扩展 ZIP，解压后在扩展管理页加载"
             --generate-notes
           )

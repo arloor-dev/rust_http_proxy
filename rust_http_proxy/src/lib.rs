@@ -205,3 +205,15 @@ pub fn create_embedded(
         .collect::<Vec<_>>();
     Ok((join_all(main_futures), handle))
 }
+
+#[cfg(test)]
+mod version_tests {
+    #[test]
+    fn app_version_starts_with_pkg_version() {
+        assert!(crate::VERSION.starts_with(env!("CARGO_PKG_VERSION")));
+        assert!(!crate::GIT_SHA.is_empty());
+        assert!(!crate::BUILD_FEATURES.is_empty());
+        assert!(crate::long_version().contains(crate::VERSION));
+        assert!(crate::long_version().contains(crate::GIT_SHA));
+    }
+}

@@ -17,7 +17,6 @@ use crate::version;
 
 const GITHUB_RELEASES_URL: &str = "https://api.github.com/repos/arloor-dev/rust_http_proxy/releases?per_page=30";
 pub const GITHUB_RELEASES_PAGE_URL: &str = "https://github.com/arloor-dev/rust_http_proxy/releases";
-const DESKTOP_TAG_PREFIX: &str = "desktop-v";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseAsset {
@@ -168,7 +167,7 @@ pub async fn check_for_updates(cfg: &AppConfig) -> Result<CheckOutcome> {
             continue;
         }
         let tag = dto.tag_name.trim();
-        if !tag.to_ascii_lowercase().starts_with(DESKTOP_TAG_PREFIX) {
+        if !is_desktop_release_tag(tag) {
             continue;
         }
         let info = release_info_from_dto(dto, current_platform_asset_suffix());
@@ -195,15 +194,39 @@ pub async fn check_for_updates(cfg: &AppConfig) -> Result<CheckOutcome> {
     }
 }
 
+fn is_desktop_release_tag(tag: &str) -> bool {
+    let trimmed = tag.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("desktop-v") {
+        return true;
+    }
+    let without_v = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    match without_v.split_once('+') {
+        Some((_, meta)) => meta
+            .split('.')
+            .next()
+            .is_some_and(|segment| segment.eq_ignore_ascii_case("desktop")),
+        None => false,
+    }
+}
+
 fn clean_release_version(tag: &str) -> String {
     let trimmed = tag.trim();
-    trimmed
+    let without_desktop = trimmed
         .strip_prefix("desktop-v")
         .or_else(|| trimmed.strip_prefix("desktop-V"))
-        .or_else(|| trimmed.strip_prefix('v'))
-        .or_else(|| trimmed.strip_prefix('V'))
-        .unwrap_or(trimmed)
-        .to_owned()
+        .unwrap_or(trimmed);
+    let without_v = without_desktop
+        .strip_prefix('v')
+        .or_else(|| without_desktop.strip_prefix('V'))
+        .unwrap_or(without_desktop);
+    without_v.split('+').next().unwrap_or(without_v).to_owned()
 }
 
 fn release_info_from_dto(dto: GithubReleaseDto, target_suffix: Option<&str>) -> ReleaseInfo {
@@ -845,12 +868,26 @@ mod tests {
     }
 
     #[test]
+    fn identifies_desktop_release_tags_and_strips_metadata() {
+        assert!(is_desktop_release_tag("v0.1.10+desktop"));
+        assert!(is_desktop_release_tag("v0.2.0-rc.1+desktop"));
+        assert!(is_desktop_release_tag("desktop-v0.1.9"));
+        assert!(is_desktop_release_tag("desktop-V0.1.9"));
+        assert!(!is_desktop_release_tag("v0.1.10"));
+        assert!(!is_desktop_release_tag("v0.1.10+cli"));
+        assert!(!is_desktop_release_tag("latest"));
+        assert_eq!(clean_release_version("v0.1.10+desktop"), "0.1.10");
+        assert_eq!(clean_release_version("desktop-v0.1.9"), "0.1.9");
+        assert_eq!(clean_release_version("v0.2.0-rc.1+desktop"), "0.2.0-rc.1");
+    }
+
+    #[test]
     fn parses_github_release_and_checksums() {
         let json = r###"{
-            "tag_name": "desktop-v0.2.0",
-            "name": "desktop-v0.2.0",
+            "tag_name": "v0.2.0+desktop",
+            "name": "MITM Desktop v0.2.0",
             "body": "## What's Changed\n- Auto update",
-            "html_url": "https://github.com/arloor-dev/rust_http_proxy/releases/tag/desktop-v0.2.0",
+            "html_url": "https://github.com/arloor-dev/rust_http_proxy/releases/tag/v0.2.0+desktop",
             "published_at": "2026-11-27T08:00:00Z",
             "draft": false,
             "assets": [
@@ -873,12 +910,27 @@ mod tests {
             ]
         }"###;
         let dto: GithubReleaseDto = serde_json::from_str(json).expect("parse dto");
+        assert!(is_desktop_release_tag(&dto.tag_name));
         let mac = release_info_from_dto(dto, Some("-macos-arm64.zip"));
         assert_eq!(mac.version, "0.2.0");
         assert_eq!(mac.checksums_url.as_deref(), Some("https://example.invalid/SHA256SUMS.txt"));
         let asset = mac.asset.expect("macos asset");
         assert_eq!(asset.name, "MITM-Desktop-0.2.0-macos-arm64.zip");
         assert_eq!(asset.sha256.as_deref(), Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
+
+        let historical = r###"{
+            "tag_name": "desktop-v0.1.9",
+            "name": "desktop-v0.1.9",
+            "body": "",
+            "html_url": "https://github.com/arloor-dev/rust_http_proxy/releases/tag/desktop-v0.1.9",
+            "published_at": "2026-11-01T08:00:00Z",
+            "draft": false,
+            "assets": []
+        }"###;
+        let historical_dto: GithubReleaseDto = serde_json::from_str(historical).expect("parse historical dto");
+        assert!(is_desktop_release_tag(&historical_dto.tag_name));
+        let historical_info = release_info_from_dto(historical_dto, Some("-macos-arm64.zip"));
+        assert_eq!(historical_info.version, "0.1.9");
 
         let sums =
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  MITM-Desktop-0.2.0-windows-x64.zip\n";

@@ -78,8 +78,17 @@ if ($Uninstall) {
 
 $CrateDir = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $WorkspaceDir = Split-Path -Parent $CrateDir
-$Version = (Select-String -Path (Join-Path $CrateDir 'Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"' |
-    Select-Object -First 1).Matches[0].Groups[1].Value
+$Version = $null
+$inWorkspacePackage = $false
+foreach ($line in Get-Content -LiteralPath (Join-Path $WorkspaceDir 'Cargo.toml')) {
+    if ($line -match '^\[workspace\.package\]') { $inWorkspacePackage = $true; continue }
+    if ($inWorkspacePackage -and $line -match '^\[') { break }
+    if ($inWorkspacePackage -and $line -match '^version\s*=\s*"([^"]+)"') {
+        $Version = $Matches[1]
+        break
+    }
+}
+if (-not $Version) { throw "missing [workspace.package] version in $(Join-Path $WorkspaceDir 'Cargo.toml')" }
 $DistDir = Join-Path $CrateDir 'dist'
 $AppDir = Join-Path $DistDir $AppName
 $BinPath = Join-Path $WorkspaceDir "target\release\$ExeName"

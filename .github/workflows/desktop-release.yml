@@ -3,7 +3,8 @@ name: Desktop Build and Release
 on:
   push:
     branches: ["master"]
-    tags: ["desktop-v*"]
+    # `+` is a GitHub glob metacharacter; escape it to match literal `v<semver>+desktop`.
+    tags: ["v*\\+desktop"]
   pull_request:
     branches: ["master"]
   workflow_dispatch:
@@ -23,6 +24,7 @@ jobs:
       release_tag: ${{ steps.meta.outputs.release_tag }}
       should_release: ${{ steps.meta.outputs.should_release }}
       should_auto_tag: ${{ steps.meta.outputs.should_auto_tag }}
+      should_ci: ${{ steps.meta.outputs.should_ci }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
       sha_short: ${{ steps.meta.outputs.sha_short }}
     steps:
@@ -38,16 +40,17 @@ jobs:
           set -euo pipefail
 
           cargo_version="$(
-            cargo metadata --no-deps --format-version 1 |
-              jq -r '.packages[] | select(.name == "mitm-desktop") | .version'
+            python3 scripts/read_workspace_version.py \
+              --check-crate rust_http_proxy/Cargo.toml \
+              --check-crate desktop/Cargo.toml
           )"
 
           if [[ ! "$cargo_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::desktop/Cargo.toml version '$cargo_version' is not a valid SemVer version"
+            echo "::error::workspace.package.version '$cargo_version' is not a valid SemVer version"
             exit 1
           fi
 
-          expected_tag="desktop-v${cargo_version}"
+          expected_tag="v${cargo_version}+desktop"
           is_prerelease="false"
           if [[ "$cargo_version" == *-* ]]; then
             is_prerelease="true"
@@ -56,20 +59,33 @@ jobs:
           sha_short="$(git rev-parse --short=8 HEAD)"
           should_release="false"
           should_auto_tag="false"
+          should_ci="true"
           release_tag=""
 
           if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            if [[ "${GITHUB_REF_NAME}" != "${expected_tag}" ]]; then
-              echo "::error::Tag '${GITHUB_REF_NAME}' does not match desktop/Cargo.toml version '${cargo_version}' (expected '${expected_tag}')"
-              exit 1
+            tag="${GITHUB_REF_NAME}"
+            tag_core="${tag#v}"
+            tag_meta=""
+            if [[ "$tag_core" == *"+"* ]]; then
+              tag_meta="${tag_core#*+}"
+              tag_core="${tag_core%%+*}"
             fi
-            if gh release view "${expected_tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-              echo "::error::GitHub Release '${expected_tag}' already exists; official releases are immutable"
-              exit 1
+            if [[ "${tag_meta}" != "desktop" ]]; then
+              echo "Tag ${tag} is not a desktop release tag; skipping desktop CI/release."
+              should_ci="false"
+            else
+              if [[ "${tag}" != "${expected_tag}" || "${tag_core}" != "${cargo_version}" ]]; then
+                echo "::error::Tag '${tag}' does not match workspace version '${cargo_version}' (expected '${expected_tag}')"
+                exit 1
+              fi
+              if gh release view "${expected_tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+                echo "::error::GitHub Release '${expected_tag}' already exists; official releases are immutable"
+                exit 1
+              fi
+              should_release="true"
+              should_auto_tag="false"
+              release_tag="${expected_tag}"
             fi
-            should_release="true"
-            should_auto_tag="false"
-            release_tag="${expected_tag}"
           elif [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/master" ]]; then
             git fetch --tags origin
             if git rev-parse -q --verify "refs/tags/${expected_tag}" >/dev/null; then
@@ -90,6 +106,7 @@ jobs:
             echo "release_tag=${release_tag}"
             echo "should_release=${should_release}"
             echo "should_auto_tag=${should_auto_tag}"
+            echo "should_ci=${should_ci}"
             echo "is_prerelease=${is_prerelease}"
             echo "sha_short=${sha_short}"
           } >> "$GITHUB_OUTPUT"
@@ -97,6 +114,7 @@ jobs:
   check:
     name: Check (${{ matrix.os }})
     needs: [prepare]
+    if: needs.prepare.outputs.should_ci == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -215,7 +233,7 @@ jobs:
           sha256sum *.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
           ls -lh
-      - name: Create and push git tag from desktop/Cargo.toml version
+      - name: Create and push git tag from workspace version
         if: needs.prepare.outputs.should_auto_tag == 'true'
         shell: bash
         env:
@@ -236,6 +254,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          CARGO_VERSION: ${{ needs.prepare.outputs.cargo_version }}
           IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
         run: |
           set -euo pipefail
@@ -244,7 +263,7 @@ jobs:
             "${RELEASE_TAG}"
             release-assets/*
             --repo "${GITHUB_REPOSITORY}"
-            --title "${RELEASE_TAG}"
+            --title "MITM Desktop v${CARGO_VERSION}"
             --generate-notes
             --latest=false
           )
