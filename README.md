@@ -1,6 +1,6 @@
 # Rust HTTP Proxy
 
-[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/arloor/rust_http_proxy)
+[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/arloor-dev/rust_http_proxy)
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/arloor/rust_http_proxy)
 
 一个基于 Rust 构建的高性能、多功能 HTTP 代理服务器，使用 `hyper`、`axum` 和 `rustls` 实现。
@@ -47,7 +47,7 @@
 ### 方式一：Linux AMD64 可执行文件
 
 ```bash
-curl -SLf https://us.arloor.dev/https://github.com/arloor/rust_http_proxy/releases/latest/download/rust_http_proxy -o /tmp/rust_http_proxy
+curl -SLf https://us.arloor.dev/https://github.com/arloor-dev/rust_http_proxy/releases/latest/download/rust_http_proxy -o /tmp/rust_http_proxy
 install /tmp/rust_http_proxy /usr/bin/rust_http_proxy
 /usr/bin/rust_http_proxy -p 7788
 ```
@@ -68,7 +68,7 @@ docker run --rm -it --privileged --net host --pid host quay.io/arloor/rust_http_
 
 ```bash
 # 克隆仓库
-git clone https://github.com/arloor/rust_http_proxy.git
+git clone https://github.com/arloor-dev/rust_http_proxy.git
 cd rust_http_proxy
 
 # 标准编译
@@ -121,8 +121,8 @@ curl https://ip.im/info -U "username:password" -x https://localhost:7788 --proxy
 
 ## 📮 联系方式
 
-- GitHub Issues: [arloor/rust_http_proxy/issues](https://github.com/arloor/rust_http_proxy/issues)
-- 项目主页: [github.com/arloor/rust_http_proxy](https://github.com/arloor/rust_http_proxy)
+- GitHub Issues: [arloor-dev/rust_http_proxy/issues](https://github.com/arloor-dev/rust_http_proxy/issues)
+- 项目主页: [github.com/arloor-dev/rust_http_proxy](https://github.com/arloor-dev/rust_http_proxy)
 
 ---
 
@@ -168,18 +168,15 @@ PR 构建也会验证并上传扩展工件；发版时，ZIP 会和三个 Rust �
 
 扩展工具栏、管理列表、弹窗和标签页使用统一的青绿色 M / 连接节点图标。图标位于 `mitm-ui/extension/icons/`，含 16、32、48、128 像素 PNG；修改图标生成脚本后，可使用安装了 Pillow 的 Python 执行 `python3 mitm-ui/scripts/generate-extension-icons.py` 重新生成。CI 直接使用已提交的 PNG，无需安装图形依赖。
 
-### 原生桌面客户端 (`mitm-desktop`)
+### 原生桌面客户端 (`desktop/`)
 
-除内置 Web 面板和浏览器扩展外，另提供独立维护和分发的跨平台原生桌面客户端 [mitm-desktop](https://github.com/arloor/mitm-desktop)（基于 Zed GPUI 构建，内置 `rust_http_proxy` 进程内直连、菜单栏/托盘常驻、系统代理一键接管/还原、CA 一键信任与请求重放，并支持管理远程实例）。
+除内置 Web 面板和浏览器扩展外，仓库内 `desktop/` 提供跨平台原生桌面客户端（crate 名 `mitm-desktop`，基于 Zed GPUI 构建，内置 `rust_http_proxy` 进程内直连、菜单栏/托盘常驻、系统代理一键接管/还原、CA 一键信任与请求重放，并支持管理远程实例）。
 
-本仓库通过 `mitm-desktop/` Git 子模块引用桌面端，并锁定到经过验证的提交。首次克隆可使用 `git clone --recurse-submodules`；已有工作区在仓库根目录执行：
+桌面端是 workspace 成员，但不参与默认 `cargo test` / `cargo build`（见根 `Cargo.toml` 的 `default-members`）。开发与打包：
 
 ```sh
-git submodule update --init --recursive
-cd mitm-desktop
-cargo run --locked
+cargo run -p mitm-desktop
+bash desktop/scripts/package-macos-app.sh
 ```
 
-桌面端保持独立 Cargo 项目、版本号和发布流程，不参与代理端的 workspace 构建。更新桌面端引用时，在仓库根目录执行 `git submodule update --remote mitm-desktop`（跟踪 `main`），检查后提交父仓库中的子模块游标。
-
-桌面端默认使用其 `Cargo.lock` 锁定的代理 Git 依赖。如需与本仓库的代理源码联调，可复制 `mitm-desktop/.cargo/config.toml.example` 为同目录的 `config.toml`，并将其中的路径改为 `../rust_http_proxy`；原示例路径适用于两个仓库并列放置的情况。
+桌面端使用独立版本号 `desktop/Cargo.toml`，发版标签为 `desktop-v<version>`，与代理端的 `v<version>` 互不占用。自动更新会从本仓库 GitHub Releases 中挑选最新的 `desktop-v*` 资产。

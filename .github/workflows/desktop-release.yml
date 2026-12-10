@@ -1,11 +1,11 @@
-name: Build and Release
+name: Desktop Build and Release
 
 on:
   push:
-    branches: ["main"]
-    tags: ["v*"]
+    branches: ["master"]
+    tags: ["desktop-v*"]
   pull_request:
-    branches: ["main"]
+    branches: ["master"]
   workflow_dispatch:
 
 permissions:
@@ -43,11 +43,11 @@ jobs:
           )"
 
           if [[ ! "$cargo_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::Cargo.toml version '$cargo_version' is not a valid SemVer version"
+            echo "::error::desktop/Cargo.toml version '$cargo_version' is not a valid SemVer version"
             exit 1
           fi
 
-          expected_tag="v${cargo_version}"
+          expected_tag="desktop-v${cargo_version}"
           is_prerelease="false"
           if [[ "$cargo_version" == *-* ]]; then
             is_prerelease="true"
@@ -60,7 +60,7 @@ jobs:
 
           if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "tag" ]]; then
             if [[ "${GITHUB_REF_NAME}" != "${expected_tag}" ]]; then
-              echo "::error::Tag '${GITHUB_REF_NAME}' does not match Cargo.toml version '${cargo_version}' (expected '${expected_tag}')"
+              echo "::error::Tag '${GITHUB_REF_NAME}' does not match desktop/Cargo.toml version '${cargo_version}' (expected '${expected_tag}')"
               exit 1
             fi
             if gh release view "${expected_tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
@@ -70,7 +70,7 @@ jobs:
             should_release="true"
             should_auto_tag="false"
             release_tag="${expected_tag}"
-          elif [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/main" ]]; then
+          elif [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/master" ]]; then
             git fetch --tags origin
             if git rev-parse -q --verify "refs/tags/${expected_tag}" >/dev/null; then
               echo "Tag ${expected_tag} already exists; running CI verification only."
@@ -111,11 +111,11 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Format check
-        run: cargo fmt --check
+        run: cargo fmt --check -p mitm-desktop
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy -p mitm-desktop --all-targets -- -D warnings
       - name: Test
-        run: cargo test
+        run: cargo test -p mitm-desktop
 
   package-macos:
     name: Package macOS (arm64)
@@ -135,9 +135,9 @@ jobs:
           APP_GIT_DIRTY: "false"
         run: |
           set -euo pipefail
-          bash scripts/package-macos-app.sh
+          bash desktop/scripts/package-macos-app.sh
           VERSION="${{ needs.prepare.outputs.cargo_version }}"
-          BIN="dist/MITM Desktop.app/Contents/MacOS/mitm-desktop"
+          BIN="desktop/dist/MITM Desktop.app/Contents/MacOS/mitm-desktop"
           short_ver="$("$BIN" -V)"
           long_ver="$("$BIN" --version)"
           echo "Short version: $short_ver"
@@ -150,12 +150,12 @@ jobs:
             fi
           fi
           ditto -c -k --sequesterRsrc --keepParent \
-            "dist/MITM Desktop.app" \
-            "dist/MITM-Desktop-${VERSION}-macos-arm64.zip"
+            "desktop/dist/MITM Desktop.app" \
+            "desktop/dist/MITM-Desktop-${VERSION}-macos-arm64.zip"
       - uses: actions/upload-artifact@v7
         with:
           name: mitm-desktop-macos-arm64
-          path: dist/MITM-Desktop-*-macos-arm64.zip
+          path: desktop/dist/MITM-Desktop-*-macos-arm64.zip
           if-no-files-found: error
 
   package-windows:
@@ -176,7 +176,7 @@ jobs:
           APP_GIT_SHA: ${{ needs.prepare.outputs.sha_short }}
           APP_GIT_DIRTY: "false"
         run: |
-          powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
+          powershell -ExecutionPolicy Bypass -File desktop\scripts\package-windows.ps1
           $bin = "target\release\mitm-desktop.exe"
           $shortVer = (& $bin -V | Out-String).Trim()
           $longVer = (& $bin --version | Out-String).Trim()
@@ -191,7 +191,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: mitm-desktop-windows-x64
-          path: dist/MITM-Desktop-*-windows-x64.zip
+          path: desktop/dist/MITM-Desktop-*-windows-x64.zip
           if-no-files-found: error
 
   release:
@@ -215,7 +215,7 @@ jobs:
           sha256sum *.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
           ls -lh
-      - name: Create and push git tag from Cargo.toml version
+      - name: Create and push git tag from desktop/Cargo.toml version
         if: needs.prepare.outputs.should_auto_tag == 'true'
         shell: bash
         env:
@@ -239,16 +239,16 @@ jobs:
           IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
         run: |
           set -euo pipefail
+          # Desktop tags must not steal GitHub's repository-wide `latest` from rust_http_proxy.
           release_args=(
             "${RELEASE_TAG}"
             release-assets/*
             --repo "${GITHUB_REPOSITORY}"
             --title "${RELEASE_TAG}"
             --generate-notes
+            --latest=false
           )
           if [[ "${IS_PRERELEASE}" == "true" ]]; then
-            release_args+=(--prerelease --latest=false)
-          else
-            release_args+=(--latest)
+            release_args+=(--prerelease)
           fi
           gh release create "${release_args[@]}"

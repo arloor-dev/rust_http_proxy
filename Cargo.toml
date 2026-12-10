@@ -1,6 +1,6 @@
 [workspace]
-members = ["rust_http_proxy", "log_x", "io_x", "prom_label"]
-exclude = ["mitm-desktop"]
+members = ["rust_http_proxy", "log_x", "io_x", "prom_label", "desktop"]
+default-members = ["rust_http_proxy", "log_x", "io_x", "prom_label"]
 resolver = "2"
 
 [workspace.package]

@@ -190,4 +190,4 @@ api.example.com:443:
 
 ## 原生桌面客户端
 
-基于 Zed GPUI 构建的跨平台原生桌面客户端已在独立仓库 [arloor/mitm-desktop](https://github.com/arloor/mitm-desktop) 维护与分发。该客户端通过本仓库暴露的 `rust_http_proxy::mitm_embedded` 接口在进程内嵌入代理引擎，提供菜单栏/系统托盘常驻、系统代理接管与还原、CA 一键信任、抓包筛选、Stub 规则管理、请求重放及远程实例管理能力。
+基于 Zed GPUI 构建的跨平台原生桌面客户端位于本仓库 `desktop/`（crate 名 `mitm-desktop`）。该客户端通过 `rust_http_proxy::mitm_embedded` 接口在进程内嵌入代理引擎，提供菜单栏/系统托盘常驻、系统代理接管与还原、CA 一键信任、抓包筛选、Stub 规则管理、请求重放及远程实例管理能力。开发运行：`cargo run -p mitm-desktop`。发版标签为 `desktop-v<version>`。

@@ -20,7 +20,7 @@ fn emit_version_metadata() {
     emit_git_rerun_hints();
 
     let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_owned());
-    let expected_tag = format!("v{pkg_version}");
+    let expected_tag = format!("desktop-v{pkg_version}");
 
     let git_sha = env_non_empty("APP_GIT_SHA").or_else(|| git_output(&["rev-parse", "--short=8", "HEAD"]));
     let is_dirty = env_bool("APP_GIT_DIRTY").unwrap_or_else(detect_git_dirty);

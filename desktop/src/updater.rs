@@ -15,8 +15,9 @@ use serde::Deserialize;
 use crate::profiles::{self, AppConfig};
 use crate::version;
 
-const GITHUB_LATEST_RELEASE_URL: &str = "https://api.github.com/repos/arloor/mitm-desktop/releases/latest";
-pub const GITHUB_RELEASES_PAGE_URL: &str = "https://github.com/arloor/mitm-desktop/releases";
+const GITHUB_RELEASES_URL: &str = "https://api.github.com/repos/arloor-dev/rust_http_proxy/releases?per_page=30";
+pub const GITHUB_RELEASES_PAGE_URL: &str = "https://github.com/arloor-dev/rust_http_proxy/releases";
+const DESKTOP_TAG_PREFIX: &str = "desktop-v";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseAsset {
@@ -95,6 +96,8 @@ struct GithubReleaseDto {
     #[serde(default)]
     draft: bool,
     #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
     assets: Vec<GithubAssetDto>,
 }
 
@@ -143,7 +146,7 @@ fn build_http_client(cfg: &AppConfig, request_timeout: Option<Duration>) -> Resu
 pub async fn check_for_updates(cfg: &AppConfig) -> Result<CheckOutcome> {
     let client = build_http_client(cfg, Some(Duration::from_secs(20)))?;
     let resp = client
-        .get(GITHUB_LATEST_RELEASE_URL)
+        .get(GITHUB_RELEASES_URL)
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
@@ -154,14 +157,35 @@ pub async fn check_for_updates(cfg: &AppConfig) -> Result<CheckOutcome> {
         return Err(anyhow!("GitHub Releases 返回错误状态码: {status}"));
     }
 
-    let dto: GithubReleaseDto = resp.json().await.context("解析 GitHub Release 响应失败")?;
-    if dto.draft {
+    let dtos: Vec<GithubReleaseDto> = resp.json().await.context("解析 GitHub Release 响应失败")?;
+    let current_is_pre = version::PKG_VERSION.contains('-');
+    let mut best: Option<ReleaseInfo> = None;
+    for dto in dtos {
+        if dto.draft {
+            continue;
+        }
+        if dto.prerelease && !current_is_pre {
+            continue;
+        }
+        let tag = dto.tag_name.trim();
+        if !tag.to_ascii_lowercase().starts_with(DESKTOP_TAG_PREFIX) {
+            continue;
+        }
+        let info = release_info_from_dto(dto, current_platform_asset_suffix());
+        let take = match &best {
+            None => true,
+            Some(cur) => version::is_newer_version(&cur.version, &info.version),
+        };
+        if take {
+            best = Some(info);
+        }
+    }
+
+    let Some(info) = best else {
         return Ok(CheckOutcome::UpToDate {
             latest_tag: version::display_tag(),
         });
-    }
-
-    let info = release_info_from_dto(dto, current_platform_asset_suffix());
+    };
     if version::is_newer_version(version::PKG_VERSION, &info.version) {
         Ok(CheckOutcome::UpdateAvailable(Box::new(info)))
     } else {
@@ -171,14 +195,19 @@ pub async fn check_for_updates(cfg: &AppConfig) -> Result<CheckOutcome> {
     }
 }
 
+fn clean_release_version(tag: &str) -> String {
+    let trimmed = tag.trim();
+    trimmed
+        .strip_prefix("desktop-v")
+        .or_else(|| trimmed.strip_prefix("desktop-V"))
+        .or_else(|| trimmed.strip_prefix('v'))
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed)
+        .to_owned()
+}
+
 fn release_info_from_dto(dto: GithubReleaseDto, target_suffix: Option<&str>) -> ReleaseInfo {
-    let clean_version = dto
-        .tag_name
-        .trim()
-        .strip_prefix('v')
-        .or_else(|| dto.tag_name.trim().strip_prefix('V'))
-        .unwrap_or(dto.tag_name.trim())
-        .to_owned();
+    let clean_version = clean_release_version(&dto.tag_name);
 
     let checksums_url = dto
         .assets
@@ -818,10 +847,10 @@ mod tests {
     #[test]
     fn parses_github_release_and_checksums() {
         let json = r###"{
-            "tag_name": "v0.2.0",
-            "name": "v0.2.0",
+            "tag_name": "desktop-v0.2.0",
+            "name": "desktop-v0.2.0",
             "body": "## What's Changed\n- Auto update",
-            "html_url": "https://github.com/arloor/mitm-desktop/releases/tag/v0.2.0",
+            "html_url": "https://github.com/arloor-dev/rust_http_proxy/releases/tag/desktop-v0.2.0",
             "published_at": "2026-11-27T08:00:00Z",
             "draft": false,
             "assets": [

@@ -6,6 +6,7 @@ set -euo pipefail
 # Uses only built-in macOS tools (sips, iconutil) plus Cargo.
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+WORKSPACE_DIR="$(cd "$ROOT_DIR/.." && pwd)"
 APP_NAME="MITM Desktop"
 BUNDLE_ID="dev.arloor.rust-http-proxy.mitm-desktop"
 VERSION="$(grep -m1 '^version' "$ROOT_DIR/Cargo.toml" | sed -E 's/.*"([^"]+)".*/\1/')"
@@ -13,9 +14,9 @@ DIST_DIR="$ROOT_DIR/dist"
 APP_DIR="$DIST_DIR/$APP_NAME.app"
 
 echo "==> Building mitm-desktop (release)..."
-cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --release
+cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --release -p mitm-desktop
 
-BIN_PATH="$ROOT_DIR/target/release/mitm-desktop"
+BIN_PATH="$WORKSPACE_DIR/target/release/mitm-desktop"
 if [[ ! -f "$BIN_PATH" ]]; then
   echo "error: release binary not found at $BIN_PATH" >&2
   exit 1

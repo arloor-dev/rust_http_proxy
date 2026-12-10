@@ -11,6 +11,7 @@ This guide helps Codex/agents contribute safely and consistently to this reposit
 
 ## Repository Map
 - `rust_http_proxy/`: primary crate source
+- `desktop/`: GPUI MITM desktop client (`mitm-desktop`)
 - `deploy/`: deployment assets
 - `rpm/`: RPM packaging assets
 - `Dockerfile*`: container build variants
@@ -21,6 +22,7 @@ This guide helps Codex/agents contribute safely and consistently to this reposit
 - `cargo build`
 2. Run (example)
 - `cargo run --package rust_http_proxy -- --help`
+- Desktop client: `cargo run -p mitm-desktop`
 3. Tests
 - `cargo test`
 

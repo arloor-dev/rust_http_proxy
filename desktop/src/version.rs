@@ -13,7 +13,7 @@ pub fn long_version() -> String {
 }
 
 pub fn display_tag() -> String {
-    format!("v{APP_VERSION}")
+    format!("desktop-v{APP_VERSION}")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,13 +48,14 @@ pub struct SemVer {
 }
 
 impl SemVer {
-    /// Parse a SemVer string with optional leading `v`/`V` and optional `+build` metadata.
+    /// Parse a SemVer string with optional `desktop-v` / `v` prefix and optional `+build` metadata.
     pub fn parse(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
-        let without_v = trimmed
+        let without_desktop = trimmed.strip_prefix("desktop-").unwrap_or(trimmed);
+        let without_v = without_desktop
             .strip_prefix('v')
-            .or_else(|| trimmed.strip_prefix('V'))
-            .unwrap_or(trimmed);
+            .or_else(|| without_desktop.strip_prefix('V'))
+            .unwrap_or(without_desktop);
         let without_build = without_v.split('+').next()?;
         let (core, pre_str) = match without_build.split_once('-') {
             Some((core, pre)) if !pre.is_empty() => (core, Some(pre)),
@@ -143,6 +144,8 @@ mod tests {
     #[test]
     fn compares_semver_versions_correctly() {
         assert!(is_newer_version("0.1.5", "0.1.6"));
+        assert!(is_newer_version("0.1.8", "desktop-v0.1.9"));
+        assert!(!is_newer_version("0.1.9", "desktop-v0.1.9"));
         assert!(is_newer_version("0.1.5+dev.12.g1234abcd", "v0.1.6"));
         assert!(!is_newer_version("0.1.5+dev.12.g1234abcd", "v0.1.5"));
         assert!(!is_newer_version("0.1.5", "v0.1.5"));

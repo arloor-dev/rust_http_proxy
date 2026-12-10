@@ -1,6 +1,4 @@
-/target/
 /dist/
 /assets/fonts/
-.cargo/config.toml
 .DS_Store
 *.log

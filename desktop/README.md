@@ -1,6 +1,6 @@
 # MITM Desktop
 
-基于 Zed GPUI（`gpui-pre` + `gpui-component`）构建的跨平台原生 HTTPS MITM 抓包与 Stub 调试桌面客户端，内置 [rust_http_proxy](https://github.com/arloor/rust_http_proxy) 代理引擎，同时支持连接远程 `rust_http_proxy` 实例进行管理。
+`rust_http_proxy` 仓库内的跨平台原生 HTTPS MITM 抓包与 Stub 调试桌面客户端（crate 名 `mitm-desktop`）。基于 Zed GPUI（`gpui-pre` + `gpui-component`）构建，通过 path 依赖内置本仓库的代理引擎，同时支持连接远程 `rust_http_proxy` 实例。
 
 ## 核心能力
 
@@ -10,52 +10,44 @@
 - **三栏抓包工作区**：可拖拽分栏、解密域名后缀管理、URL 分类树、虚拟化请求列表、Request/Response 详情（Tree-sitter JSON 高亮、SSE 事件卡片、图片预览与缩放 Lightbox、原生导出与图片剪贴板）。
 - **Stub 规则管理器**：规则拖拽排序、URL 匹配测试、Response / Upstream / Headers / ModHeader 模式、JSON 格式化与 `Cmd/Ctrl+S` 保存。
 - **请求重放（Replay）与多环境 Profile**：支持修改并经由代理或直连重放任意捕获请求；支持管理多个远程 `rust_http_proxy` 连接（支持自签 `--over-tls` 证书、本地 `0600` 凭据文件或系统钥匙串）。
-- **语义化版本展示与自动更新**：工具栏、菜单栏/托盘与设置页展示编译期注入的版本号与 Git 信息（未发正式版自动附带 `+dev.<N>.g<sha>`）；支持启动与后台自动检查 GitHub Releases、SHA-256 校验下载，并在 macOS `.app` 与 Windows 用户安装目录内一键替换重启更新。
+- **语义化版本展示与自动更新**：工具栏、菜单栏/托盘与设置页展示编译期注入的版本号与 Git 信息（未发正式版自动附带 `+dev.<N>.g<sha>`）；支持启动与后台自动检查本仓库 GitHub Releases 中的 `desktop-v*` 标签、SHA-256 校验下载，并在 macOS `.app` 与 Windows 用户安装目录内一键替换重启更新。
 
 ## 构建与打包
 
-需要 Rust **1.90.0+**。
-
-### 运行与构建
+需要 Rust **1.90.0+**。请在仓库根目录执行（`desktop/` 是 workspace 成员，产物在根 `target/`）：
 
 ```bash
 # 开发运行
-cargo run
+cargo run -p mitm-desktop
 
 # 发布构建
-cargo build --release
+cargo build --release -p mitm-desktop
 ```
 
 ### macOS 打包
 
 ```bash
-# 输出 dist/MITM Desktop.app
-bash scripts/package-macos-app.sh
+# 输出 desktop/dist/MITM Desktop.app
+bash desktop/scripts/package-macos-app.sh
 
 # 可选：指定本地代码签名证书以保持钥匙串信任稳定
-MACOS_CODESIGN_IDENTITY="证书名" bash scripts/package-macos-app.sh
+MACOS_CODESIGN_IDENTITY="证书名" bash desktop/scripts/package-macos-app.sh
 ```
 
 ### Windows 打包与安装
 
 ```powershell
-# 打包为 dist\MITM-Desktop-<版本>-windows-x64.zip
-powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
+# 打包为 desktop\dist\MITM-Desktop-<版本>-windows-x64.zip
+powershell -ExecutionPolicy Bypass -File desktop\scripts\package-windows.ps1
 
 # 打包并安装到当前用户（%LOCALAPPDATA%\Programs\MITM Desktop，无需管理员权限）
-powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -Install
+powershell -ExecutionPolicy Bypass -File desktop\scripts\package-windows.ps1 -Install
 
 # 卸载（保留用户数据目录）
-powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -Uninstall
+powershell -ExecutionPolicy Bypass -File desktop\scripts\package-windows.ps1 -Uninstall
 ```
 
-## 与本地 `rust_http_proxy` 联调
-
-默认情况下 `Cargo.toml` 通过 Git 依赖引用 `rust_http_proxy`。如果需要在本地同时修改 `rust_http_proxy`（例如调整 `mitm_embedded` 接口）与桌面端，可复制示例配置启用本地路径覆盖（该文件已在 `.gitignore` 中忽略）：
-
-```bash
-cp .cargo/config.toml.example .cargo/config.toml
-```
+桌面端版本号以 `desktop/Cargo.toml` 为准，发版 Git 标签为 `desktop-v<version>`，与代理端 `v<version>` 分开。
 
 ## 响应正文修改
 
@@ -63,9 +55,9 @@ Stub 规则编辑器中的「响应正文修改」支持替换、锚点前后插
 
 支持 UTF-8 HTML / JS / JSON 等文本及 gzip / deflate / br / zstd 压缩响应。代理最多缓冲 4 MiB、10 秒；SSE、非文本、分段响应或超限时原样转发，抓取详情的正文提示展示执行结果。注入脚本仍须符合目标页面 CSP。
 
-本地内置服务和远程服务使用同一 `response_body_edits` 协议；远程服务需同步升级。旧服务不支持正文操作，但不含正文操作的规则继续省略新字段。开发时按上节启用本地路径覆盖；正式集成需在代理库提交后更新 Git 依赖锁定的提交。
+本地内置服务和远程服务使用同一 `response_body_edits` 协议；远程服务需同步升级。旧服务不支持正文操作，但不含正文操作的规则继续省略新字段。
 
-BABI SAML 同页提交示例及完整协议见 `rust_http_proxy` 的 `examples/mitm-babi-saml.json` 和 `docs/mitm.md`。
+BABI SAML 同页提交示例及完整协议见 `examples/mitm-babi-saml.json` 和 `docs/mitm.md`。
 
 ## 常用快捷键
 

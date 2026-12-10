@@ -12,3 +12,5 @@ mitm-ui/node_modules/
 
 mitm-ui/dist-extension/
 mitm-ui/release/
+desktop/dist/
+desktop/assets/fonts/

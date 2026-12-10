@@ -1,4 +1,0 @@
-# Copy this file to `.cargo/config.toml` (gitignored) when developing
-# `mitm-desktop` alongside a local checkout of `rust_http_proxy`.
-[patch."https://github.com/arloor/rust_http_proxy"]
-rust_http_proxy = { path = "../rust_http_proxy/rust_http_proxy" }

@@ -77,15 +77,16 @@ if ($Uninstall) {
 }
 
 $CrateDir = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$WorkspaceDir = Split-Path -Parent $CrateDir
 $Version = (Select-String -Path (Join-Path $CrateDir 'Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"' |
     Select-Object -First 1).Matches[0].Groups[1].Value
 $DistDir = Join-Path $CrateDir 'dist'
 $AppDir = Join-Path $DistDir $AppName
-$BinPath = Join-Path $CrateDir "target\release\$ExeName"
+$BinPath = Join-Path $WorkspaceDir "target\release\$ExeName"
 
 if (-not $SkipBuild) {
     Write-Host "==> Building mitm-desktop $Version (release)..."
-    & cargo build --manifest-path (Join-Path $CrateDir 'Cargo.toml') --release
+    & cargo build --manifest-path (Join-Path $CrateDir 'Cargo.toml') --release -p mitm-desktop
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
 }
 if (-not (Test-Path $BinPath)) { throw "release binary not found at $BinPath" }
@@ -221,7 +222,7 @@ $props = @{
     DisplayIcon     = "$installedExe,0"
     InstallLocation = $InstallDir
     UninstallString = $uninstallCmd
-    URLInfoAbout    = 'https://github.com/arloor/mitm-desktop'
+    URLInfoAbout    = 'https://github.com/arloor-dev/rust_http_proxy'
 }
 foreach ($name in $props.Keys) {
     New-ItemProperty -Path $UninstallKey -Name $name -Value $props[$name] -PropertyType String -Force | Out-Null
