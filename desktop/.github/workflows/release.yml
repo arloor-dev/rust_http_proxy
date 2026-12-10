@@ -1,0 +1,254 @@
+name: Build and Release
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Resolve Version & Release Mode
+    runs-on: ubuntu-latest
+    outputs:
+      cargo_version: ${{ steps.meta.outputs.cargo_version }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      should_release: ${{ steps.meta.outputs.should_release }}
+      should_auto_tag: ${{ steps.meta.outputs.should_auto_tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      sha_short: ${{ steps.meta.outputs.sha_short }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Resolve version and release mode
+        id: meta
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          cargo_version="$(
+            cargo metadata --no-deps --format-version 1 |
+              jq -r '.packages[] | select(.name == "mitm-desktop") | .version'
+          )"
+
+          if [[ ! "$cargo_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Cargo.toml version '$cargo_version' is not a valid SemVer version"
+            exit 1
+          fi
+
+          expected_tag="v${cargo_version}"
+          is_prerelease="false"
+          if [[ "$cargo_version" == *-* ]]; then
+            is_prerelease="true"
+          fi
+
+          sha_short="$(git rev-parse --short=8 HEAD)"
+          should_release="false"
+          should_auto_tag="false"
+          release_tag=""
+
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            if [[ "${GITHUB_REF_NAME}" != "${expected_tag}" ]]; then
+              echo "::error::Tag '${GITHUB_REF_NAME}' does not match Cargo.toml version '${cargo_version}' (expected '${expected_tag}')"
+              exit 1
+            fi
+            if gh release view "${expected_tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+              echo "::error::GitHub Release '${expected_tag}' already exists; official releases are immutable"
+              exit 1
+            fi
+            should_release="true"
+            should_auto_tag="false"
+            release_tag="${expected_tag}"
+          elif [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            git fetch --tags origin
+            if git rev-parse -q --verify "refs/tags/${expected_tag}" >/dev/null; then
+              echo "Tag ${expected_tag} already exists; running CI verification only."
+            elif gh release view "${expected_tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+              echo "::error::GitHub Release '${expected_tag}' already exists without a matching tag"
+              exit 1
+            else
+              echo "Version ${cargo_version} has no tag ${expected_tag} yet; will auto-tag and publish release after builds succeed."
+              should_release="true"
+              should_auto_tag="true"
+              release_tag="${expected_tag}"
+            fi
+          fi
+
+          {
+            echo "cargo_version=${cargo_version}"
+            echo "release_tag=${release_tag}"
+            echo "should_release=${should_release}"
+            echo "should_auto_tag=${should_auto_tag}"
+            echo "is_prerelease=${is_prerelease}"
+            echo "sha_short=${sha_short}"
+          } >> "$GITHUB_OUTPUT"
+
+  check:
+    name: Check (${{ matrix.os }})
+    needs: [prepare]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Format check
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test
+        run: cargo test
+
+  package-macos:
+    name: Package macOS (arm64)
+    needs: [prepare]
+    if: needs.prepare.outputs.should_release == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build and package macOS .app
+        env:
+          APP_RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          APP_GIT_SHA: ${{ needs.prepare.outputs.sha_short }}
+          APP_GIT_DIRTY: "false"
+        run: |
+          set -euo pipefail
+          bash scripts/package-macos-app.sh
+          VERSION="${{ needs.prepare.outputs.cargo_version }}"
+          BIN="dist/MITM Desktop.app/Contents/MacOS/mitm-desktop"
+          short_ver="$("$BIN" -V)"
+          long_ver="$("$BIN" --version)"
+          echo "Short version: $short_ver"
+          echo "Long version:  $long_ver"
+          if [[ "${{ needs.prepare.outputs.should_release }}" == "true" ]]; then
+            expected="mitm-desktop ${VERSION}"
+            if [[ "$short_ver" != "$expected" ]]; then
+              echo "::error::Expected release version '$expected', got '$short_ver'"
+              exit 1
+            fi
+          fi
+          ditto -c -k --sequesterRsrc --keepParent \
+            "dist/MITM Desktop.app" \
+            "dist/MITM-Desktop-${VERSION}-macos-arm64.zip"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mitm-desktop-macos-arm64
+          path: dist/MITM-Desktop-*-macos-arm64.zip
+          if-no-files-found: error
+
+  package-windows:
+    name: Package Windows (x64)
+    needs: [prepare]
+    if: needs.prepare.outputs.should_release == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build and package Windows zip
+        shell: pwsh
+        env:
+          APP_RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          APP_GIT_SHA: ${{ needs.prepare.outputs.sha_short }}
+          APP_GIT_DIRTY: "false"
+        run: |
+          powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
+          $bin = "target\release\mitm-desktop.exe"
+          $shortVer = (& $bin -V | Out-String).Trim()
+          $longVer = (& $bin --version | Out-String).Trim()
+          Write-Host "Short version: $shortVer"
+          Write-Host "Long version:  $longVer"
+          if ("${{ needs.prepare.outputs.should_release }}" -eq "true") {
+            $expected = "mitm-desktop ${{ needs.prepare.outputs.cargo_version }}"
+            if ($shortVer -ne $expected) {
+              throw "Expected release version '$expected', got '$shortVer'"
+            }
+          }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mitm-desktop-windows-x64
+          path: dist/MITM-Desktop-*-windows-x64.zip
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub Release
+    needs: [prepare, check, package-macos, package-windows]
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -lh
+      - name: Create and push git tag from Cargo.toml version
+        if: needs.prepare.outputs.should_auto_tag == 'true'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          git fetch --tags origin
+          if git rev-parse -q --verify "refs/tags/${RELEASE_TAG}" >/dev/null; then
+            echo "::error::Tag ${RELEASE_TAG} already exists on origin; aborting auto-tag to prevent duplicate release"
+            exit 1
+          fi
+          git config --local user.name "github-actions[bot]"
+          git config --local user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "${RELEASE_TAG}" -m "Release ${RELEASE_TAG}" "${GITHUB_SHA}"
+          git push origin "refs/tags/${RELEASE_TAG}"
+      - name: Create Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          release_args=(
+            "${RELEASE_TAG}"
+            release-assets/*
+            --repo "${GITHUB_REPOSITORY}"
+            --title "${RELEASE_TAG}"
+            --generate-notes
+          )
+          if [[ "${IS_PRERELEASE}" == "true" ]]; then
+            release_args+=(--prerelease --latest=false)
+          else
+            release_args+=(--latest)
+          fi
+          gh release create "${release_args[@]}"
