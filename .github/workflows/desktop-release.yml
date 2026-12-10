@@ -115,7 +115,7 @@ jobs:
     name: Check (macos)
     needs: [prepare]
     if: needs.prepare.outputs.should_ci == 'true'
-    runs-on: [self-hosted, tuka-local-macos]
+    runs-on: [self-hosted, local-macos]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -154,7 +154,7 @@ jobs:
     name: Package macOS (arm64)
     needs: [prepare]
     if: needs.prepare.outputs.should_release == 'true' || github.event_name == 'workflow_dispatch'
-    runs-on: [self-hosted, tuka-local-macos]
+    runs-on: [self-hosted, local-macos]
     steps:
       - uses: actions/checkout@v6
         with:
